@@ -1,0 +1,967 @@
+// «По пути» — мини-приложение Telegram. Без сборки и фреймворков, чтобы грузилось быстро даже при слабой сети.
+'use strict';
+(function () {
+  const CFG = window.POPUTI_CONFIG || {};
+  const I18N = window.POPUTI_I18N;
+  const TG = window.Telegram && window.Telegram.WebApp;
+  const tg = TG && TG.initData ? TG : null;
+  const initData = tg ? tg.initData : (CFG.devInitData || '');
+  const app = document.getElementById('app');
+  const MAPLIBRE = 'https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl';
+  const MAP_STYLE = 'https://tiles.openfreemap.org/styles/liberty';
+  const CITY = { lat: 48.4647, lng: 35.0462 };
+
+  // ───────── хранилище на телефоне ─────────
+  const LS = {
+    get(k, d) { try { const v = JSON.parse(localStorage.getItem('pp:' + k)); return v == null ? d : v; } catch (_) { return d; } },
+    set(k, v) { try { localStorage.setItem('pp:' + k, JSON.stringify(v)); return true; } catch (_) { return false; } },
+  };
+
+  let lang = LS.get('lang', null) ||
+    (TG && TG.initDataUnsafe && TG.initDataUnsafe.user && TG.initDataUnsafe.user.language_code === 'ru' ? 'ru' : 'uk');
+
+  const S = {
+    me: LS.get('me', null),
+    timers: [],
+    draft: { request: {}, drive: {}, place: {}, reg: {}, rate: {}, chat: {} },
+    search: null,
+    photos: {},
+    onOutbox: null,
+  };
+  let ACT = {};
+
+  // ───────── мелочи ─────────
+  const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  function t(key, vars) {
+    const d = I18N[lang] || I18N.uk;
+    let s = d[key] != null ? d[key] : (I18N.uk[key] != null ? I18N.uk[key] : key);
+    if (vars) s = s.replace(/\{(\w+)\}/g, (_, k) => (vars[k] == null ? '' : vars[k]));
+    return s;
+  }
+  function plural(n, key) {
+    const m10 = n % 10, m100 = n % 100;
+    const form = m10 === 1 && m100 !== 11 ? 'one' : m10 >= 2 && m10 <= 4 && (m100 < 10 || m100 >= 20) ? 'few' : 'many';
+    return t(key + '_' + form, { n });
+  }
+  const uid = () => (crypto.randomUUID ? crypto.randomUUID() : 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+    const r = Math.random() * 16 | 0; return (c === 'x' ? r : (r & 3 | 8)).toString(16);
+  }));
+  const fmtTime = (d) => new Date(d).toLocaleTimeString(lang === 'ru' ? 'ru-RU' : 'uk-UA', { hour: '2-digit', minute: '2-digit', timeZone: 'Europe/Kyiv' });
+  const fmt1 = (x) => (x == null ? '' : Number(x).toFixed(1).replace('.', ','));
+  function get(path) { return path.split('.').reduce((o, k) => (o == null ? undefined : o[k]), S.draft); }
+  function set(path, v) {
+    const ks = path.split('.'); let o = S.draft;
+    for (let i = 0; i < ks.length - 1; i++) { if (o[ks[i]] == null) o[ks[i]] = {}; o = o[ks[i]]; }
+    o[ks[ks.length - 1]] = v;
+  }
+
+  // ───────── география и цена (как на сервере) ─────────
+  function distM(a, b) {
+    const R = 6371000, r = (d) => d * Math.PI / 180;
+    const s = Math.sin(r(b.lat - a.lat) / 2) ** 2 + Math.cos(r(a.lat)) * Math.cos(r(b.lat)) * Math.sin(r(b.lng - a.lng) / 2) ** 2;
+    return 2 * R * Math.asin(Math.min(1, Math.sqrt(s)));
+  }
+  function priceCap(a, b) {
+    const c = (S.me && S.me.config) || { fuelPrice: 60, litersPerKm: 0.08, roadFactor: 1.3, minPrice: 20 };
+    const km = distM(a, b) * c.roadFactor / 1000;
+    return Math.max(c.minPrice, Math.ceil(km * c.litersPerKm * c.fuelPrice / 5) * 5);
+  }
+  const hasPt = (p) => p && typeof p.lat === 'number' && typeof p.lng === 'number';
+
+  // ───────── сеть ─────────
+  class ApiError extends Error { constructor(code) { super(code); this.code = code; } }
+  function setOnline(on) {
+    const el = document.getElementById('net');
+    el.hidden = on;
+    if (!on) el.textContent = t('offline_banner');
+  }
+  async function api(action, params) {
+    if (!initData) throw new ApiError('no_telegram');
+    if (!CFG.apiUrl || CFG.apiUrl.includes('YOUR-PROJECT')) throw new ApiError('not_configured');
+    let res;
+    try {
+      const ctl = new AbortController();
+      const timer = setTimeout(() => ctl.abort(), 20000);
+      res = await fetch(CFG.apiUrl, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ initData, action, params: params || {} }), signal: ctl.signal,
+      });
+      clearTimeout(timer);
+    } catch (_) { setOnline(false); throw new ApiError('offline'); }
+    setOnline(true);
+    const j = await res.json().catch(() => ({ ok: false, error: 'server' }));
+    if (!j.ok) throw new ApiError(j.error || 'server');
+    return j.data;
+  }
+  function errText(e) {
+    const code = (e && e.code) || 'server';
+    const s = t('err_' + code);
+    return s === 'err_' + code ? t('err_server') : s;
+  }
+  let toastTimer;
+  function toast(msg) {
+    const el = document.getElementById('toast');
+    el.textContent = msg; el.hidden = false;
+    clearTimeout(toastTimer); toastTimer = setTimeout(() => { el.hidden = true; }, 3500);
+  }
+  const fail = (e) => toast(errText(e));
+  function ask(msg) {
+    return new Promise((res) => {
+      if (tg && tg.showConfirm) { try { tg.showConfirm(msg, (ok) => res(!!ok)); return; } catch (_) {} }
+      res(window.confirm(msg));
+    });
+  }
+  function haptic(kind) { try { tg && tg.HapticFeedback && tg.HapticFeedback.notificationOccurred(kind || 'success'); } catch (_) {} }
+
+  async function loadMe() {
+    const me = await api('me.get');
+    S.me = me; LS.set('me', me);
+    if (!LS.get('lang', null)) lang = me.user.lang;
+    return me;
+  }
+
+  // ───────── офлайн-очередь сообщений ─────────
+  let flushing = false;
+  async function flush() {
+    if (flushing) return;
+    flushing = true;
+    let sent = 0;
+    try {
+      for (;;) {
+        const box = LS.get('outbox', []);
+        if (!box.length) break;
+        const it = box[0];
+        try { await api('msg.send', it); sent++; } catch (e) {
+          if (e.code === 'offline' || e.code === 'server') break;
+          toast(errText(e));
+        }
+        LS.set('outbox', LS.get('outbox', []).filter((x) => x.clientId !== it.clientId));
+      }
+    } finally { flushing = false; }
+    if (S.onOutbox && sent) S.onOutbox(true);
+  }
+  function queueMsg(item) {
+    item.clientId = uid();
+    const box = LS.get('outbox', []);
+    box.push(item);
+    if (!LS.set('outbox', box)) { toast(t('err_storage')); return; }
+    if (S.onOutbox) S.onOutbox(false);
+    flush();
+  }
+  setInterval(flush, 5000);
+  window.addEventListener('online', () => { setOnline(true); flush(); });
+  window.addEventListener('offline', () => setOnline(false));
+
+  // ───────── фото ─────────
+  function pickPhoto() {
+    return new Promise((resolve) => {
+      const inp = document.getElementById('filepick');
+      inp.value = '';
+      inp.onchange = async () => {
+        const f = inp.files && inp.files[0];
+        if (!f) return resolve(null);
+        try { resolve(await compress(f)); } catch (_) { toast(t('err_bad_photo')); resolve(null); }
+      };
+      inp.click();
+    });
+  }
+  // Сжимаем до ~100–200 КБ: фото места должно уходить даже по слабой сети.
+  function compress(file) {
+    return new Promise((resolve, reject) => {
+      const img = new Image();
+      const url = URL.createObjectURL(file);
+      img.onload = () => {
+        URL.revokeObjectURL(url);
+        let out = '';
+        for (const [side, q] of [[1024, 0.6], [800, 0.5], [640, 0.45]]) {
+          const k = Math.min(1, side / Math.max(img.width, img.height));
+          const c = document.createElement('canvas');
+          c.width = Math.round(img.width * k); c.height = Math.round(img.height * k);
+          c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+          out = c.toDataURL('image/jpeg', q);
+          if (out.length * 0.75 < 250000) break;
+        }
+        resolve(out);
+      };
+      img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('img')); };
+      img.src = url;
+    });
+  }
+  async function photoUrl(id) {
+    if (!id) return null;
+    if (S.photos[id]) return S.photos[id];
+    const cached = LS.get('ph:' + id, null);
+    if (cached) return (S.photos[id] = cached);
+    const r = await api('photo.get', { id });
+    S.photos[id] = r.dataUrl;
+    return r.dataUrl;
+  }
+  // Подгружает фото во все <img data-photo="id"> на экране.
+  function hydratePhotos(root) {
+    (root || app).querySelectorAll('img[data-photo]').forEach(async (img) => {
+      const id = img.getAttribute('data-photo');
+      try { img.src = await photoUrl(id); img.hidden = false; } catch (_) { /* нет сети — покажем позже */ }
+    });
+  }
+
+  // ───────── геолокация с проверкой на подмену GPS ─────────
+  function rawGeo() {
+    return new Promise((resolve) => {
+      const done = (p) => { clearTimeout(tm); resolve(p); };
+      const tm = setTimeout(() => resolve(null), 12000);
+      const viaBrowser = () => {
+        if (!navigator.geolocation) return done(null);
+        navigator.geolocation.getCurrentPosition(
+          (p) => done({ lat: p.coords.latitude, lng: p.coords.longitude, accuracy: p.coords.accuracy }),
+          () => done(null), { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 });
+      };
+      const LM = tg && tg.LocationManager;
+      if (LM && typeof LM.init === 'function') {
+        LM.init(() => {
+          if (!LM.isLocationAvailable) return viaBrowser();
+          LM.getLocation((d) => d ? done({ lat: d.latitude, lng: d.longitude, accuracy: d.horizontal_accuracy || null }) : viaBrowser());
+        });
+      } else viaBrowser();
+    });
+  }
+  async function getGeo() {
+    const p = await rawGeo();
+    if (!p) { toast(t('geo_failed')); return null; }
+    p.takenAt = Date.now();
+    const last = LS.get('lastGeo', null);
+    const outside = distM(p, CITY) > 40000;
+    const jumped = last && distM(p, last) > 3000 && Date.now() - last.takenAt < 5 * 60000;
+    const vague = p.accuracy != null && p.accuracy > 150;
+    p.suspicious = !!(outside || jumped || vague);
+    if (!p.suspicious) { LS.set('lastGeo', p); return p; }
+    // Похоже на подмену: предлагаем последнее точное место, если оно свежее (до 2 часов).
+    if (last && Date.now() - last.takenAt < 2 * 3600000 && await ask(t('geo_suspicious_use_last', { time: fmtTime(last.takenAt) }))) {
+      return Object.assign({}, last, { suspicious: false, fromLast: true });
+    }
+    toast(t('geo_suspicious'));
+    return p;
+  }
+
+  // ───────── карта (грузится только когда нужна) ─────────
+  let mapLibPromise = null;
+  function loadMapLib() {
+    if (window.maplibregl) return Promise.resolve();
+    if (mapLibPromise) return mapLibPromise;
+    mapLibPromise = new Promise((resolve, reject) => {
+      const css = document.createElement('link');
+      css.rel = 'stylesheet'; css.href = MAPLIBRE + '.css';
+      document.head.appendChild(css);
+      const s = document.createElement('script');
+      s.src = MAPLIBRE + '.js'; s.onload = resolve;
+      s.onerror = () => { mapLibPromise = null; reject(new Error('map')); };
+      document.head.appendChild(s);
+      setTimeout(() => reject(new Error('map')), 15000);
+    });
+    return mapLibPromise;
+  }
+  function sheet(html, cls) {
+    const el = document.createElement('div');
+    el.className = 'sheet ' + (cls || '');
+    el.innerHTML = '<div class="panel">' + html + '</div>';
+    el.addEventListener('click', (e) => { if (e.target === el) close(); });
+    document.body.appendChild(el);
+    function close() { el.remove(); }
+    return { el, close };
+  }
+  // Выбор точки: двигаете карту, точка под перекрестьем. readOnly — просто показать место.
+  function openMap(opts) {
+    return new Promise((resolve) => {
+      const center = hasPt(opts.center) ? opts.center : CITY;
+      const sh = sheet(
+        '<div class="mapbox"><div id="map"></div>' +
+        (opts.readOnly ? '' : '<svg class="cross" viewBox="0 0 36 36" aria-hidden="true"><path d="M18 34s-11-11-11-19a11 11 0 0 1 22 0c0 8-11 19-11 19z" fill="var(--accent)"/><circle cx="18" cy="15" r="4" fill="#fff"/></svg>') +
+        '</div><div class="mapbar">' +
+        (opts.readOnly ? '' : '<p class="small">' + esc(t('map_hint')) + '</p>') +
+        '<div class="btns"><button class="btn line" data-m="cancel">' + esc(t(opts.readOnly ? 'close' : 'cancel')) + '</button>' +
+        (opts.readOnly ? '' : '<button class="btn" data-m="ok">' + esc(t('map_pick')) + '</button>') + '</div></div>', 'map');
+      let map = null;
+      sh.el.addEventListener('click', (e) => {
+        const b = e.target.closest('[data-m]'); if (!b) return;
+        if (b.dataset.m === 'ok' && map) { const c = map.getCenter(); sh.close(); resolve({ lat: c.lat, lng: c.lng }); }
+        if (b.dataset.m === 'cancel') { sh.close(); resolve(null); }
+      });
+      loadMapLib().then(() => {
+        map = new window.maplibregl.Map({ container: 'map', style: MAP_STYLE, center: [center.lng, center.lat], zoom: hasPt(opts.center) ? 16 : 12 });
+        if (opts.readOnly) new window.maplibregl.Marker({ color: '#1E5FA8' }).setLngLat([center.lng, center.lat]).addTo(map);
+      }).catch(() => {
+        sh.el.querySelector('.mapbox').innerHTML = '<div class="warn" style="margin:16px">' + esc(t('map_failed')) + '</div>';
+      });
+    });
+  }
+
+  // ───────── поле «точка»: мои точки / карта / гео / фото ─────────
+  function pointField(path, label, opts) {
+    opts = opts || {};
+    const p = get(path) || {};
+    const chosen = hasPt(p);
+    return '<div class="card">' +
+      '<div style="font-size:14px;font-weight:600">' + esc(label) + '</div>' +
+      (chosen
+        ? '<div class="row"><div class="thumb">' + (p.photo || p.photoId
+          ? '<img alt="" ' + (p.photo ? 'src="' + p.photo + '"' : 'hidden data-photo="' + esc(p.photoId) + '"') + '>'
+          : pinIcon()) + '</div><div style="display:flex;flex-direction:column;gap:2px;min-width:0"><b>' + esc(p.label || t('point_on_map')) + '</b>' +
+          (p.note ? '<span class="small">' + esc(p.note) + '</span>' : '') +
+          (p.suspicious ? '<span class="small" style="color:var(--bad-ink)">' + esc(t('geo_suspicious')) + '</span>' : '') + '</div></div>'
+        : '<p class="small">' + esc(t('point_choose')) + '</p>') +
+      '<div class="btns">' +
+      '<button class="btn small" data-act="pt-places" data-path="' + path + '">' + esc(t('my_places')) + '</button>' +
+      '<button class="btn small" data-act="pt-map" data-path="' + path + '">' + esc(t('on_map')) + '</button>' +
+      '<button class="btn small" data-act="pt-geo" data-path="' + path + '">' + esc(t('geo_now')) + '</button></div>' +
+      (opts.label ? '<input class="in" aria-label="' + esc(t('point_name')) + '" placeholder="' + esc(t('point_name')) + '" data-bind="' + path + '.label" value="' + esc(p.label || '') + '">' : '') +
+      (opts.note ? '<textarea class="in" rows="2" aria-label="' + esc(t('pickup_note')) + '" placeholder="' + esc(t('pickup_note_ph')) + '" data-bind="' + path + '.note">' + esc(p.note || '') + '</textarea>' +
+        '<button class="btn small" data-act="pt-photo" data-path="' + path + '">' + esc(p.photo || p.photoId ? t('photo_change') : t('photo_add')) + '</button>' : '') +
+      '</div>';
+  }
+  const pinIcon = () => '<svg viewBox="0 0 24 24" width="26" height="26" aria-hidden="true"><path d="M12 21s-7-7-7-12a7 7 0 0 1 14 0c0 5-7 12-7 12z" fill="none" stroke="var(--accent)" stroke-width="1.8"/><circle cx="12" cy="9" r="2.5" fill="var(--accent)"/></svg>';
+
+  const pointActs = {
+    'pt-places'(el) {
+      const path = el.dataset.path;
+      const places = (S.me && S.me.places) || [];
+      const sh = sheet('<h2>' + esc(t('my_places')) + '</h2>' +
+        (places.length ? places.map((p, i) => '<button class="card" style="border:0;text-align:left" data-i="' + i + '"><b>' + esc(p.title) + '</b><span class="small">' + esc(p.note) + '</span></button>').join('')
+          : '<p class="empty">' + esc(t('no_places')) + '</p>') +
+        '<a class="btn line" href="#/place/new">' + esc(t('place_add')) + '</a>');
+      sh.el.addEventListener('click', (e) => {
+        if (e.target.closest('a')) { sh.close(); return; }
+        const b = e.target.closest('[data-i]'); if (!b) return;
+        const p = places[Number(b.dataset.i)];
+        set(path, { lat: p.lat, lng: p.lng, label: p.title, note: p.note, placeId: p.id, photoId: p.photo_id });
+        sh.close(); rerender();
+      });
+    },
+    async 'pt-map'(el) {
+      const path = el.dataset.path;
+      const cur = get(path) || {};
+      const r = await openMap({ center: hasPt(cur) ? cur : null });
+      if (!r) return;
+      set(path, Object.assign({}, cur, r, { placeId: null, suspicious: false, label: cur.placeId ? '' : cur.label }));
+      rerender();
+    },
+    async 'pt-geo'(el) {
+      const path = el.dataset.path;
+      const g = await getGeo();
+      if (!g) return;
+      const cur = get(path) || {};
+      set(path, Object.assign({}, cur, { lat: g.lat, lng: g.lng, placeId: null, suspicious: g.suspicious, label: cur.placeId ? '' : cur.label }));
+      rerender();
+    },
+    async 'pt-photo'(el) {
+      const path = el.dataset.path;
+      const ph = await pickPhoto();
+      if (!ph) return;
+      set(path, Object.assign({}, get(path) || {}, { photo: ph }));
+      rerender();
+    },
+  };
+
+  // ───────── отрисовка общих кусков ─────────
+  function ratingLine(r) {
+    if (!r) return '';
+    const tag = '<span class="tag">' + esc(t('newbie')) + '</span>';
+    if (!r.reviews) return tag;
+    return '<span class="star">★ ' + fmt1(r.rating) + '</span> · ' + esc(plural(r.reviews, 'reviews')) + (r.isNew ? ' ' + tag : '');
+  }
+  function tagsLine(r) {
+    if (!r || !r.tags || !r.tags.length) return '';
+    return '<div class="wrap">' + r.tags.map((x) => '<span class="tag' + (TAGS_BAD.has(x.tag) ? ' bad' : '') + '">' + esc(t('tag_' + x.tag)) + ' · ' + x.n + '</span>').join('') + '</div>';
+  }
+  const TAGS_BAD = new Set(['late', 'rude', 'dangerous', 'price_up', 'no_show', 'hard_to_find']);
+  const back = (href, label) => '<a class="back" href="' + href + '">← ' + esc(label || t('back')) + '</a>';
+  function stepper(path, cap) {
+    const v = get(path);
+    return '<div class="card"><div class="stepper"><div style="display:flex;flex-direction:column;gap:2px">' +
+      '<span style="font-size:14px;font-weight:600">' + esc(t(path.startsWith('drive') ? 'price_per_seat' : 'your_price')) + '</span>' +
+      '<span class="val">' + v + ' ' + esc(t('uah')) + '</span>' +
+      (cap ? '<span class="small">' + esc(t('price_cap', { cap })) + '</span>' : '<span class="small">' + esc(t('price_cap_unknown')) + '</span>') +
+      '</div><div class="row"><button class="round" data-act="step" data-path="' + path + '" data-d="-5" aria-label="' + esc(t('price_less')) + '">−</button>' +
+      '<button class="round" data-act="step" data-path="' + path + '" data-d="5" aria-label="' + esc(t('price_more')) + '">+</button></div></div></div>';
+  }
+  const commonActs = {
+    step(el) {
+      const path = el.dataset.path;
+      const cap = Number(el.closest('[data-cap]') ? el.closest('[data-cap]').dataset.cap : 0) || 1000;
+      const v = Math.min(cap, Math.max(20, (Number(get(path)) || 50) + Number(el.dataset.d)));
+      set(path, v); rerender();
+    },
+  };
+  function timeToDate(hhmm) {
+    const [h, m] = String(hhmm || '').split(':').map(Number);
+    if (!Number.isFinite(h)) return null;
+    const d = new Date(); d.setHours(h, m || 0, 0, 0);
+    if (d.getTime() < Date.now() - 10 * 60000) d.setDate(d.getDate() + 1);
+    return d;
+  }
+  const hhmm = (d) => { const x = new Date(d); return String(x.getHours()).padStart(2, '0') + ':' + String(x.getMinutes()).padStart(2, '0'); };
+  const snow = () => '<svg class="deco" viewBox="0 0 220 220" width="220" height="220" aria-hidden="true"><g fill="none" stroke="var(--deco)" stroke-width="3" stroke-linecap="round">' +
+    [[150, 64, 3.0], [204, 150, 1.5], [96, 22, 1.0]].map(([x, y, s]) => '<path vector-effect="non-scaling-stroke" transform="translate(' + x + ' ' + y + ') scale(' + s + ')" d="M0 -10V10M-8.66 -5L8.66 5M-8.66 5L8.66 -5"/>').join('') + '</g></svg>';
+  function season() { const m = new Date().getMonth() + 1; return m === 12 || m <= 2 ? 'winter' : m <= 5 ? 'spring' : m <= 8 ? 'summer' : 'autumn'; }
+
+  // ───────── экраны ─────────
+
+  // Главная: приветствие для новых, выбор роли и активные поездки для зарегистрированных.
+  async function viewHome() {
+    mount('<div class="spin">' + esc(t('loading')) + '</div>');
+    try { await loadMe(); } catch (e) { if (!S.me) return mountError(e); }
+    const me = S.me;
+    if (!me.user.registered) {
+      mount('<div class="hero">' + (season() === 'winter' ? snow() : '') +
+        '<div class="city">' + esc(t('city')) + ' · ' + esc(t('season_' + season())) + '</div>' +
+        '<h1>' + esc(t('app_name')) + '</h1><p>' + esc(t('tagline')) + '</p>' +
+        '<ol class="steps"><li><b>1</b>' + esc(t('step1')) + '</li><li><b>2</b>' + esc(t('step2')) + '</li><li><b>3</b>' + esc(t('step3')) + '</li></ol></div>' +
+        '<a class="btn big push" href="#/register">' + esc(t('start')) + '</a>');
+      return;
+    }
+    const trips = me.trips || [];
+    mount('<div class="hero" style="gap:10px;padding-top:8px">' + (season() === 'winter' ? snow() : '') +
+      '<div class="city">' + esc(t('city')) + ' · ' + esc(t('season_' + season())) + '</div>' +
+      '<h1 style="font-size:40px">' + esc(t('app_name')) + '</h1></div>' +
+      (me.user.paused ? '<div class="warn">' + esc(t('err_paused')) + '</div>' : '') +
+      '<a class="choice main" href="#/request"><b>' + esc(t('need_ride')) + '</b><span>' + esc(t('need_ride_sub')) + '</span></a>' +
+      '<a class="choice alt" href="#/drive"><b>' + esc(t('i_drive')) + '</b><span>' + esc(t('i_drive_sub')) + '</span></a>' +
+      ((me.rides || []).length ? '<h2>' + esc(t('my_rides')) + '</h2>' + me.rides.map((r) =>
+        '<a class="card" href="#/ride/' + r.id + '"><div class="spread"><b>' + esc(r.from_label) + ' → ' + esc(r.to_label) + '</b><span>' + fmtTime(r.depart_at) + '</span></div>' +
+        '<span class="small">' + esc(t('seats_left', { n: r.seats_left })) + (r.waiting ? ' · <b style="color:var(--accent)">' + esc(t('waiting_n', { n: r.waiting })) + '</b>' : '') + '</span></a>').join('') : '') +
+      (trips.length ? '<h2>' + esc(t('my_trips')) + '</h2>' + trips.map((x) =>
+        '<a class="card" href="#/' + (x.needsReview ? 'rate' : 'trip') + '/' + x.id + '"><div class="spread"><b>' + esc(x.as_driver ? x.from_label + ' → ' + x.to_label : x.drop_label) + '</b><span>' + fmtTime(x.depart_at) + '</span></div>' +
+        '<span class="small">' + esc(x.needsReview ? t('please_rate') : t('st_' + x.status)) + ' · ' + x.price + ' ' + esc(t('uah')) + '</span></a>').join('') : '') +
+      '<div class="btns push"><a class="btn line" href="#/places">' + esc(t('my_places')) + '</a><a class="btn line" href="#/register">' + esc(t('profile')) + '</a></div>' +
+      '<p class="small center">' + ratingLine(me.rating) + '</p>');
+  }
+
+  // Регистрация и профиль: телефон из Telegram, имя, роль, машина.
+  async function viewRegister() {
+    if (!S.me) { try { await loadMe(); } catch (e) { return mountError(e); } }
+    const me = S.me, r = S.draft.reg;
+    if (!r.init) {
+      Object.assign(r, {
+        init: true, firstName: me.user.firstName, role: me.user.role, lang,
+        minDriverRating: String(me.user.minDriverRating),
+        makeModel: me.car ? me.car.make_model : '', color: me.car ? me.car.color : '', plate: me.car ? me.car.plate : '', seats: me.car ? String(me.car.seats) : '3',
+      });
+    }
+    const drv = r.role === 'driver';
+    const inp = (k, label, extra) => '<label class="f">' + esc(label) + '<input class="in" data-bind="reg.' + k + '" value="' + esc(r[k] || '') + '" ' + (extra || '') + '></label>';
+    mount((me.user.registered ? back('#/') : back('#/')) +
+      '<h1>' + esc(me.user.registered ? t('profile') : t('registration')) + '</h1>' +
+      (me.user.phoneVerified
+        ? '<div class="card" style="flex-direction:row;align-items:center;gap:12px"><svg viewBox="0 0 24 24" width="28" height="28" aria-hidden="true"><circle cx="12" cy="12" r="12" fill="var(--soft)"/><path d="M7.5 12.5l3 3 6-6.5" fill="none" stroke="var(--accent)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>' +
+          '<div style="display:flex;flex-direction:column"><b>+380 •• ••• ' + esc(me.user.phoneTail || '') + '</b><span class="small">' + esc(t('phone_ok')) + '</span></div></div>'
+        : '<div class="card"><b>' + esc(t('phone_need')) + '</b><span class="small">' + esc(t('phone_why')) + '</span><button class="btn" data-act="phone">' + esc(t('phone_share')) + '</button></div>') +
+      inp('firstName', t('name'), 'maxlength="40" autocomplete="given-name"') +
+      '<div class="seg"><button data-act="role" data-v="passenger" aria-pressed="' + !drv + '">' + esc(t('passenger')) + '</button><button data-act="role" data-v="driver" aria-pressed="' + drv + '">' + esc(t('driver')) + '</button></div>' +
+      (drv
+        ? '<div class="grid2">' + inp('makeModel', t('car_model'), 'maxlength="40" placeholder="Skoda Octavia"') + inp('color', t('car_color'), 'maxlength="30"') +
+          inp('plate', t('car_plate'), 'maxlength="15" placeholder="AE 1234 XX" autocapitalize="characters"') +
+          '<label class="f">' + esc(t('car_seats')) + '<select class="in" data-bind="reg.seats">' + [1, 2, 3, 4, 5, 6].map((n) => '<option' + (String(n) === r.seats ? ' selected' : '') + '>' + n + '</option>').join('') + '</select></label></div>' +
+          '<p class="small">' + esc(t('plate_why')) + '</p>'
+        : '<label class="f">' + esc(t('min_driver_rating')) + '<select class="in" data-bind="reg.minDriverRating">' +
+          [['0', t('any')], ['4', '4,0'], ['4.5', '4,5']].map(([v, l]) => '<option value="' + v + '"' + (Number(v) === Number(r.minDriverRating) ? ' selected' : '') + '>' + esc(l) + '</option>').join('') + '</select></label>') +
+      '<label class="f">' + esc(t('language')) + '<select class="in" data-bind="reg.lang"><option value="uk"' + (r.lang === 'uk' ? ' selected' : '') + '>Українська</option><option value="ru"' + (r.lang === 'ru' ? ' selected' : '') + '>Русский</option></select></label>' +
+      (me.user.registered ? '' : '<label class="check"><input type="checkbox" data-bind-check="reg.rules"' + (r.rules ? ' checked' : '') + '>' + esc(t('rules')) + '</label>') +
+      '<button class="btn big push" data-act="save">' + esc(t('done')) + '</button>');
+    ACT = {
+      role(el) { r.role = el.dataset.v; rerender(); },
+      phone() {
+        if (!tg || !tg.requestContact) return toast(t('phone_via_bot'));
+        tg.requestContact(async (sent) => {
+          if (!sent) return;
+          toast(t('phone_wait'));
+          for (let i = 0; i < 15; i++) {
+            await new Promise((res) => setTimeout(res, 2000));
+            try { await loadMe(); } catch (_) { continue; }
+            if (S.me.user.phoneVerified) { haptic(); return rerender(); }
+          }
+          toast(t('phone_via_bot'));
+        });
+      },
+      async save(el) {
+        if (!me.user.registered && !r.rules) return toast(t('err_rules_required'));
+        el.disabled = true;
+        try {
+          await api('me.save', {
+            firstName: r.firstName, role: r.role, lang: r.lang, rulesAccepted: !!r.rules || me.user.registered,
+            minDriverRating: Number(r.minDriverRating),
+            car: drv || r.makeModel ? { makeModel: r.makeModel, color: r.color, plate: r.plate, seats: Number(r.seats) } : undefined,
+          });
+          lang = r.lang; LS.set('lang', lang);
+          await loadMe();
+          haptic();
+          go(drv ? 'drive' : 'request');
+        } catch (e) { el.disabled = false; fail(e); }
+      },
+    };
+  }
+
+  // Заявка пассажира.
+  async function viewRequest() {
+    if (!S.me) { try { await loadMe(); } catch (e) { return mountError(e); } }
+    const d = S.draft.request;
+    if (!d.time) d.time = hhmm(Date.now() + 10 * 60000);
+    const cap = hasPt(d.pickup) && hasPt(d.drop) ? priceCap(d.pickup, d.drop) : 0;
+    if (d.price == null) d.price = 50;
+    if (cap && d.price > cap) d.price = cap;
+    mount(back('#/') + '<h1>' + esc(t('where_to')) + '</h1>' +
+      pointField('request.pickup', t('pickup'), { note: true }) +
+      pointField('request.drop', t('dropoff'), { label: true }) +
+      '<label class="f">' + esc(t('when')) + '<input class="in" type="time" data-bind="request.time" value="' + esc(d.time) + '"></label>' +
+      '<div data-cap="' + (cap || 1000) + '">' + stepper('request.price', cap) + '</div>' +
+      '<div class="warn">' + esc(t('alarm_hint')) + '</div>' +
+      '<button class="btn big push" data-act="find">' + esc(t('find_car')) + '</button>');
+    hydratePhotos();
+    ACT = Object.assign({}, pointActs, commonActs, {
+      find() {
+        if (!hasPt(d.pickup)) return toast(t('need_pickup'));
+        if (!hasPt(d.drop)) return toast(t('need_drop'));
+        const at = timeToDate(d.time);
+        if (!at) return toast(t('need_time'));
+        S.search = { pickup: d.pickup, drop: Object.assign({}, d.drop, { label: d.drop.label || t('point_on_map') }), at: at.getTime(), price: d.price };
+        go('matches');
+      },
+    });
+  }
+
+  // Кому по пути: список водителей с рейтингом и фильтром.
+  async function viewMatches() {
+    if (!S.search) return go('request');
+    const q = S.search;
+    const st = { strict: true, data: null };
+    async function load() {
+      app.querySelector('#res').innerHTML = '<div class="spin">' + esc(t('searching')) + '</div>';
+      try {
+        st.data = await api('search', { pickup: q.pickup, drop: q.drop, at: q.at });
+        draw();
+      } catch (e) { app.querySelector('#res').innerHTML = '<div class="warn">' + esc(errText(e)) + '</div>'; }
+    }
+    const minR = Number(S.me.user.minDriverRating) || 0;
+    function draw() {
+      const all = st.data.results;
+      const shown = all.filter((r) => !st.strict || r.driver.isNew || r.driver.rating >= minR);
+      const hidden = all.length - shown.length;
+      app.querySelector('#flt').innerHTML = minR ? '<button class="chip" data-act="flt" aria-pressed="' + st.strict + '">' + esc(t('rating_from', { r: fmt1(minR) })) + '</button>' +
+        '<span class="small">' + esc(hidden ? t('hidden_n', { n: hidden }) : '') + '</span>' : '';
+      app.querySelector('#res').innerHTML = shown.length ? shown.map((r, i) => {
+        const mine = q.price;
+        return '<div class="card"><div class="spread"><span class="title">' + esc(r.driver.name) + '</span><span class="price">' + r.price + ' ' + esc(t('uah')) + '</span></div>' +
+          '<div style="font-size:14px">' + ratingLine(r.driver) + (r.car ? ' · ' + esc(r.car) : '') + '</div>' +
+          '<div class="small">' + esc(t('pickup_at', { time: fmtTime(r.pickupAt) })) + ' · ' + esc(t('detour_min', { n: r.detourMin })) + ' · ' + esc(t('seats_left', { n: r.seatsLeft })) + '</div>' +
+          tagsLine(r.driver) +
+          (mine >= r.price
+            ? '<button class="btn" data-act="book" data-i="' + i + '" data-p="' + r.price + '">' + esc(t('send_request')) + '</button>'
+            : '<div class="btns"><button class="btn" data-act="book" data-i="' + i + '" data-p="' + r.price + '">' + esc(t('accept_price', { p: r.price })) + '</button>' +
+              '<button class="btn ghost" data-act="book" data-i="' + i + '" data-p="' + Math.min(mine, r.cap) + '">' + esc(t('offer_price', { p: Math.min(mine, r.cap) })) + '</button></div>') +
+          '</div>';
+      }).join('') : '<div class="empty">' + esc(t('nobody')) + '</div><button class="btn line" data-act="reload">' + esc(t('refresh')) + '</button>';
+      st.shown = shown;
+    }
+    mount(back('#/request', t('edit_request')) + '<h1>' + esc(t('on_your_way')) + '</h1>' +
+      '<p class="sub">' + esc((q.pickup.label || t('pickup')) + ' → ' + q.drop.label + ' · ' + fmtTime(q.at) + ' · ' + t('your_price_short', { p: q.price })) + '</p>' +
+      '<div class="row" id="flt"></div><div class="list" id="res"></div>');
+    ACT = {
+      flt() { st.strict = !st.strict; draw(); },
+      reload: load,
+      async book(el) {
+        const r = st.shown[Number(el.dataset.i)];
+        el.disabled = true;
+        try {
+          const b = await api('booking.create', {
+            rideId: r.rideId,
+            pickup: { lat: q.pickup.lat, lng: q.pickup.lng, note: q.pickup.note || '', placeId: q.pickup.placeId || undefined, photo: q.pickup.photo || undefined },
+            drop: { lat: q.drop.lat, lng: q.drop.lng, label: q.drop.label },
+            price: Number(el.dataset.p),
+          });
+          haptic(); go('trip/' + b.id);
+        } catch (e) { el.disabled = false; fail(e); }
+      },
+    };
+    load();
+  }
+
+  // Маршрут водителя.
+  async function viewDrive() {
+    if (!S.me) { try { await loadMe(); } catch (e) { return mountError(e); } }
+    if (!S.me.car) { S.draft.reg.role = 'driver'; toast(t('need_car')); return go('register'); }
+    const d = S.draft.drive, car = S.me.car;
+    if (!d.time) d.time = hhmm(Date.now() + 15 * 60000);
+    if (!d.seats) d.seats = String(Math.min(2, car.seats));
+    if (d.detour == null) d.detour = '5';
+    if (d.minRating == null) d.minRating = '4';
+    const cap = hasPt(d.from) && hasPt(d.to) ? priceCap(d.from, d.to) : 0;
+    if (d.price == null) d.price = 50;
+    if (cap && d.price > cap) d.price = cap;
+    const sel = (k, opts) => '<select class="in" data-bind="drive.' + k + '">' + opts.map(([v, l]) => '<option value="' + v + '"' + (String(d[k]) === String(v) ? ' selected' : '') + '>' + esc(l) + '</option>').join('') + '</select>';
+    mount(back('#/') + '<h1>' + esc(t('where_you_go')) + '</h1><p class="sub">' + esc(car.color + ' ' + car.make_model + ' · ' + car.plate) + '</p>' +
+      pointField('drive.from', t('from'), { label: true }) +
+      pointField('drive.to', t('to'), { label: true }) +
+      '<div class="grid2"><label class="f">' + esc(t('depart')) + '<input class="in" type="time" data-bind="drive.time" value="' + esc(d.time) + '"></label>' +
+      '<label class="f">' + esc(t('free_seats')) + sel('seats', Array.from({ length: car.seats }, (_, i) => [i + 1, i + 1])) + '</label>' +
+      '<label class="f">' + esc(t('max_detour')) + sel('detour', [[0, '0'], [3, '3'], [5, '5'], [10, '10'], [15, '15']]) + '</label>' +
+      '<label class="f">' + esc(t('min_pass_rating')) + sel('minRating', [['4', '4,0'], ['4.5', '4,5'], ['', t('any')]]) + '</label></div>' +
+      '<p class="small">' + esc(t('newbies_note')) + '</p>' +
+      '<div data-cap="' + (cap || 1000) + '">' + stepper('drive.price', cap) + '</div>' +
+      '<button class="btn big push" data-act="publish">' + esc(t('publish')) + '</button>');
+    ACT = Object.assign({}, pointActs, commonActs, {
+      async publish(el) {
+        if (!hasPt(d.from) || !hasPt(d.to)) return toast(t('need_route'));
+        const at = timeToDate(d.time);
+        el.disabled = true;
+        try {
+          const r = await api('ride.create', {
+            from: { lat: d.from.lat, lng: d.from.lng, label: d.from.label || t('point_on_map') },
+            to: { lat: d.to.lat, lng: d.to.lng, label: d.to.label || t('point_on_map') },
+            departAt: at.getTime(), seats: Number(d.seats), maxDetourMin: Number(d.detour),
+            minPassengerRating: d.minRating === '' ? null : Number(d.minRating), price: d.price,
+          });
+          haptic(); go('ride/' + r.id);
+        } catch (e) { el.disabled = false; fail(e); }
+      },
+    });
+  }
+
+  // Водитель: запросы попутчиков на мой маршрут.
+  async function viewRide(id) {
+    const st = { data: null, counter: {} };
+    mount(back('#/', t('home')) + '<h1>' + esc(t('requests_on_way')) + '</h1><p class="sub" id="sub"></p><div class="list" id="list"><div class="spin">' + esc(t('loading')) + '</div></div>' +
+      '<button class="btn danger push" data-act="cancelRide">' + esc(t('cancel_ride')) + '</button>');
+    async function load(force) {
+      try { st.data = await api('ride.get', { id }); draw(force === true); } catch (e) { if (!st.data) app.querySelector('#list').innerHTML = '<div class="warn">' + esc(errText(e)) + '</div>'; }
+    }
+    function draw(force) {
+      const { ride, bookings } = st.data;
+      app.querySelector('#sub').textContent = ride.fromLabel + ' → ' + ride.toLabel + ' · ' + fmtTime(ride.departAt) + ' · ' + t('seats_left', { n: ride.seatsLeft });
+      const list = app.querySelector('#list');
+      if (!force && document.activeElement && document.activeElement.tagName === 'INPUT' && list.contains(document.activeElement)) return;
+      list.innerHTML = bookings.length ? bookings.map((b) => {
+        const p = b.passenger;
+        const cp = st.counter[b.id] || b.price;
+        return '<div class="card"><div class="spread"><span class="title">' + esc(p.name) + '</span><span class="price">' + b.price + ' ' + esc(t('uah')) + '</span></div>' +
+          '<div style="font-size:14px">' + ratingLine(p) + ' · ' + esc(t('detour_min', { n: b.detourMin })) + '</div>' +
+          '<div class="small">' + esc(t('pickup')) + ': ' + esc(b.pickupNote || '—') + (b.pickupEta ? ' · ~' + fmtTime(b.pickupEta) : '') + '<br>' + esc(t('dropoff')) + ': ' + esc(b.dropLabel) + '</div>' +
+          tagsLine(p) +
+          (b.status === 'pending'
+            ? '<div class="btns"><button class="btn" data-act="acc" data-id="' + b.id + '">' + esc(t('take')) + '</button><button class="btn line" data-act="dec" data-id="' + b.id + '">' + esc(t('decline')) + '</button></div>' +
+              '<div class="row"><button class="round" data-act="cp" data-id="' + b.id + '" data-d="-5" aria-label="' + esc(t('price_less')) + '">−</button><b style="flex:1;text-align:center">' + cp + ' ' + esc(t('uah')) + '</b>' +
+              '<button class="round" data-act="cp" data-id="' + b.id + '" data-d="5" aria-label="' + esc(t('price_more')) + '">+</button><button class="btn ghost" data-act="counter" data-id="' + b.id + '">' + esc(t('offer')) + '</button></div>'
+            : b.status === 'countered'
+              ? '<p class="small">' + esc(t('you_offered', { p: b.counterPrice })) + '</p>'
+              : '<a class="btn" href="#/trip/' + b.id + '">' + esc(t('open_chat')) + '</a>') +
+          '<a class="btn link" href="#/trip/' + b.id + '">' + esc(t('details')) + '</a></div>';
+      }).join('') : '<div class="empty">' + esc(t('no_requests')) + '</div>';
+    }
+    async function respond(el, action, extra) {
+      el.disabled = true;
+      try { await api('booking.respond', Object.assign({ id: el.dataset.id, action }, extra || {})); haptic(); await load(true); } catch (e) { el.disabled = false; fail(e); }
+    }
+    ACT = {
+      acc(el) { respond(el, 'accept'); },
+      dec(el) { respond(el, 'decline'); },
+      cp(el) { const b = st.data.bookings.find((x) => x.id === el.dataset.id); st.counter[b.id] = Math.max(20, (st.counter[b.id] || b.price) + Number(el.dataset.d)); draw(true); },
+      counter(el) { respond(el, 'counter', { price: st.counter[el.dataset.id] || st.data.bookings.find((x) => x.id === el.dataset.id).price }); },
+      async cancelRide(el) {
+        if (!(await ask(t('cancel_ride_q')))) return;
+        el.disabled = true;
+        try { await api('ride.cancel', { id }); go(''); } catch (e) { el.disabled = false; fail(e); }
+      },
+    };
+    await load();
+    S.timers.push(setInterval(load, 6000));
+  }
+
+  // Поездка: статус, торг, точка посадки и чат с офлайн-очередью.
+  async function viewTrip(id) {
+    const st = { data: null, msgs: [], lastId: 0 };
+    app.classList.add('full');
+    mount(back('#/', t('home')) + '<div id="head"><div class="spin">' + esc(t('loading')) + '</div></div><div id="status"></div>' +
+      '<div class="chat" id="chat" aria-live="polite"></div><div id="tools"></div>');
+    function drawHead() {
+      const { booking: b, other: o, car } = st.data;
+      app.querySelector('#head').innerHTML = '<div class="card" style="gap:4px"><div class="spread"><span class="title">' + esc(o.name) + ' ' + ratingLine(o) + '</span>' +
+        (b.pickupEta ? '<span style="font-weight:700;color:var(--accent)">~' + fmtTime(b.pickupEta) + '</span>' : '') + '</div>' +
+        '<div class="small">' + (car ? esc(car.color + ' ' + car.makeModel) + (car.plate ? ' · <b>' + esc(car.plate) + '</b>' : '') + ' · ' : '') + b.price + ' ' + esc(t('uah')) + '</div>' +
+        '<div class="small">' + esc(t('pickup')) + ': ' + esc(b.pickup.note || '—') + ' <button class="btn link" style="min-height:32px;font-size:14px" data-act="showPickup">' + esc(t('show_on_map')) + '</button></div>' +
+        (b.pickup.photoId ? '<button class="zoom" data-act="zoom" aria-label="' + esc(t('pickup_photo')) + '"><img class="photo mini" alt="' + esc(t('pickup_photo')) + '" hidden data-photo="' + esc(b.pickup.photoId) + '"></button>' : '') + '</div>';
+      hydratePhotos(app.querySelector('#head'));
+    }
+    function drawStatus() {
+      const b = st.data.booking;
+      let h = '';
+      if (b.status === 'pending') h = b.iAmDriver
+        ? '<div class="btns"><button class="btn" data-act="acc">' + esc(t('take')) + '</button><button class="btn line" data-act="dec">' + esc(t('decline')) + '</button></div>'
+        : '<div class="info">' + esc(t('wait_driver')) + '</div>';
+      else if (b.status === 'countered') h = b.iAmDriver
+        ? '<div class="info">' + esc(t('you_offered', { p: b.counterPrice })) + '</div>'
+        : '<div class="card"><b>' + esc(t('driver_offers', { p: b.counterPrice })) + '</b><div class="btns"><button class="btn" data-act="ansYes">' + esc(t('agree')) + '</button><button class="btn line" data-act="ansNo">' + esc(t('refuse')) + '</button></div></div>';
+      else if (b.status === 'accepted') h = '<div class="warn" style="font-size:13px;padding:10px 12px">' + esc(t('alarm_chat')) + '</div>';
+      else if (b.status === 'done') h = b.reviewed ? '<div class="info">' + esc(t('trip_done')) + '</div>' : '<a class="btn" href="#/rate/' + b.id + '">' + esc(t('please_rate')) + '</a>';
+      else h = '<div class="warn">' + esc(t('st_' + b.status)) + '</div>';
+      app.querySelector('#status').innerHTML = h;
+    }
+    function msgHtml(m, pending) {
+      let body = '';
+      if (m.kind === 'text') body = esc(m.text);
+      else if (m.kind === 'arrived') body = '<b>' + esc(t('i_am_here')) + '</b>';
+      else if (m.kind === 'geo') body = '<b>' + esc(t('geo')) + '</b><span class="meta">' + esc(t('geo_meta', { acc: m.accuracy ? Math.round(m.accuracy) : '?', time: fmtTime(m.takenAt || m.createdAt || Date.now()) })) + '</span>' +
+        (m.suspicious ? '<span class="alert">' + esc(t('geo_suspicious')) + '</span>' : '') +
+        '<button class="btn link" style="min-height:32px;align-self:flex-start" data-act="showGeo" data-lat="' + m.lat + '" data-lng="' + m.lng + '">' + esc(t('show_on_map')) + '</button>';
+      else if (m.kind === 'photo') body = pending ? '<img class="photo" alt="' + esc(t('photo')) + '" src="' + m.photo + '">' : '<img class="photo" alt="' + esc(t('photo')) + '" hidden data-photo="' + esc(m.photoId) + '"><span class="meta">' + esc(t('photo')) + '</span>';
+      const time = pending ? t('pending_net') : fmtTime(m.createdAt);
+      return '<div class="msg ' + (m.mine || pending ? 'me' : 'them') + (pending ? ' pending' : '') + '">' + body + '<span class="meta">' + esc(time) + '</span></div>';
+    }
+    function drawChat() {
+      const el = app.querySelector('#chat');
+      const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+      const box = LS.get('outbox', []).filter((x) => x.bookingId === id);
+      const sentIds = new Set(st.msgs.map((m) => m.clientId));
+      el.innerHTML = (st.msgs.length || box.length ? '' : '<p class="small center">' + esc(t('chat_empty')) + '</p>') +
+        st.msgs.map((m) => msgHtml(m, false)).join('') + box.filter((x) => !sentIds.has(x.clientId)).map((m) => msgHtml(m, true)).join('');
+      hydratePhotos(el);
+      if (nearBottom) el.scrollTop = el.scrollHeight;
+    }
+    function drawTools() {
+      const b = st.data.booking, o = st.data.other;
+      const active = ['pending', 'countered', 'accepted'].includes(b.status);
+      const tools = app.querySelector('#tools');
+      if (tools.dataset.state === b.status + (o.phone || '')) return; // не трогаем поле ввода без нужды
+      tools.dataset.state = b.status + (o.phone || '');
+      tools.innerHTML = active
+        ? '<div style="display:flex;flex-direction:column;gap:8px">' +
+          '<div class="btns"><button class="btn small" data-act="here">' + esc(t('i_am_here')) + '</button><button class="btn small" data-act="sendPhoto">' + esc(t('photo_place')) + '</button><button class="btn small" data-act="sendGeo">' + esc(t('geo')) + '</button></div>' +
+          '<div class="row"><input class="in" id="msg" aria-label="' + esc(t('message')) + '" placeholder="' + esc(t('message')) + '" maxlength="500" data-bind="chat.' + id + '" value="' + esc(S.draft.chat[id] || '') + '">' +
+          '<button class="btn" style="width:48px;padding:0" data-act="send" aria-label="' + esc(t('send')) + '"><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M5 12h13M13 6l6 6-6 6" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></button></div>' +
+          '<div class="spread">' + (o.phone ? '<a class="btn link" href="tel:' + esc(o.phone) + '">' + esc(t('call')) + '</a>' : '<span></span>') +
+          (b.status === 'accepted' ? '<button class="btn link" data-act="finish">' + esc(t('trip_over')) + '</button>' : '') +
+          '<button class="btn link" style="color:var(--bad)" data-act="cancel">' + esc(t('cancel')) + '</button></div></div>'
+        : '';
+    }
+    async function load() {
+      try {
+        const d = await api('booking.get', { id, after: st.lastId });
+        if (!st.data) { st.data = d; st.msgs = d.messages; drawHead(); } else {
+          const changed = d.booking.status !== st.data.booking.status || (d.other.phone !== st.data.other.phone);
+          st.data.booking = d.booking; st.data.other = d.other; st.data.car = d.car;
+          st.msgs = st.msgs.concat(d.messages);
+          if (changed) drawHead();
+        }
+        if (st.msgs.length) st.lastId = st.msgs[st.msgs.length - 1].id;
+        LS.set('trip:' + id, { data: st.data, msgs: st.msgs.slice(-50) });
+        drawStatus(); drawChat(); drawTools();
+      } catch (e) {
+        if (!st.data) {
+          const cached = LS.get('trip:' + id, null); // нет сети — показываем то, что было
+          if (cached) { st.data = cached.data; st.msgs = cached.msgs; drawHead(); drawStatus(); drawChat(); drawTools(); }
+          else app.querySelector('#head').innerHTML = '<div class="warn">' + esc(errText(e)) + '</div>';
+        }
+      }
+    }
+    // Новое в очереди — сразу показываем; отправилось — подтягиваем с сервера, чтобы сообщение не мигало.
+    S.onOutbox = (sent) => { if (!st.data) return; if (sent) load(); else drawChat(); };
+    const respond = async (el, action) => {
+      el.disabled = true;
+      try { await api('booking.respond', { id, action }); haptic(); await load(); } catch (e) { el.disabled = false; fail(e); }
+    };
+    ACT = {
+      acc(el) { respond(el, 'accept'); },
+      dec(el) { respond(el, 'decline'); },
+      async ansYes(el) { el.disabled = true; try { await api('booking.answer', { id, accept: true }); haptic(); await load(); } catch (e) { el.disabled = false; fail(e); } },
+      async ansNo(el) { el.disabled = true; try { await api('booking.answer', { id, accept: false }); await load(); } catch (e) { el.disabled = false; fail(e); } },
+      send() {
+        const text = (S.draft.chat[id] || '').trim();
+        if (!text) return;
+        S.draft.chat[id] = ''; app.querySelector('#msg').value = '';
+        queueMsg({ bookingId: id, kind: 'text', text });
+      },
+      here() { queueMsg({ bookingId: id, kind: 'arrived' }); haptic(); },
+      async sendPhoto() { const ph = await pickPhoto(); if (ph) queueMsg({ bookingId: id, kind: 'photo', photo: ph }); },
+      async sendGeo() {
+        const g = await getGeo();
+        if (g) queueMsg({ bookingId: id, kind: 'geo', lat: g.lat, lng: g.lng, accuracy: g.accuracy, takenAt: g.takenAt, suspicious: g.suspicious });
+      },
+      showGeo(el) { openMap({ center: { lat: Number(el.dataset.lat), lng: Number(el.dataset.lng) }, readOnly: true }); },
+      showPickup() { openMap({ center: st.data.booking.pickup, readOnly: true }); },
+      zoom(el) {
+        const img = el.querySelector('img');
+        if (!img || !img.src) return;
+        const sh = sheet('<img class="photo" style="max-height:70vh;object-fit:contain" alt="' + esc(t('pickup_photo')) + '" src="' + img.src + '"><button class="btn line" data-z="1">' + esc(t('close')) + '</button>');
+        sh.el.querySelector('[data-z]').onclick = sh.close;
+      },
+      async finish(el) {
+        el.disabled = true;
+        try { await api('booking.finish', { id }); go('rate/' + id); } catch (e) { el.disabled = false; fail(e); }
+      },
+      async cancel(el) {
+        if (!(await ask(t('cancel_trip_q')))) return;
+        el.disabled = true;
+        try { await api('booking.cancel', { id }); await load(); } catch (e) { el.disabled = false; fail(e); }
+      },
+    };
+    await load();
+    flush();
+    S.timers.push(setInterval(load, 4000));
+  }
+
+  // Отзыв после поездки (обе стороны).
+  async function viewRate(id) {
+    mount('<div class="spin">' + esc(t('loading')) + '</div>');
+    let d;
+    try { d = await api('booking.get', { id }); } catch (e) { return mountError(e); }
+    const b = d.booking, o = d.other;
+    if (b.reviewed) { toast(t('already_rated')); return go(''); }
+    const r = S.draft.rate[id] || (S.draft.rate[id] = { stars: 5, tags: {}, text: '', block: false, complaint: false, ctext: '' });
+    const good = b.iAmDriver ? ['on_time', 'polite', 'easy_to_find'] : ['on_time', 'polite', 'safe_driving', 'clean_car'];
+    const bad = b.iAmDriver ? ['late', 'rude', 'no_show', 'hard_to_find'] : ['late', 'rude', 'dangerous', 'price_up'];
+    const chips = (list, isBad) => '<div class="wrap">' + list.map((x) => '<button class="chip' + (isBad ? ' bad' : '') + '" data-act="tag" data-v="' + x + '" aria-pressed="' + !!r.tags[x] + '">' + esc(t('tag_' + x)) + '</button>').join('') + '</div>';
+    mount('<h1 style="margin-top:12px">' + esc(t('how_was')) + '</h1><p class="sub">' + esc(o.name + ' · ' + (b.iAmDriver ? b.dropLabel : b.fromLabel + ' → ' + b.toLabel) + ' · ' + b.price + ' ' + t('uah')) + '</p>' +
+      '<div class="row" style="gap:4px">' + [1, 2, 3, 4, 5].map((n) => '<button data-act="star" data-v="' + n + '" aria-label="' + esc(t('stars_n', { n })) + '" aria-pressed="' + (n === r.stars) + '" style="width:52px;height:52px;border:0;background:none;padding:0"><svg viewBox="0 0 24 24" width="40" height="40" aria-hidden="true"><path d="M12 2.5l2.9 6 6.6.9-4.8 4.6 1.2 6.5L12 17.4l-5.9 3.1 1.2-6.5L2.5 9.4l6.6-.9z" fill="' + (n <= r.stars ? '#C98F00' : 'var(--line)') + '"/></svg></button>').join('') + '</div>' +
+      '<b style="font-size:14px">' + esc(t('liked')) + '</b>' + chips(good, false) +
+      '<b style="font-size:14px">' + esc(t('not_ok')) + '</b>' + chips(bad, true) +
+      '<textarea class="in" rows="2" aria-label="' + esc(t('review')) + '" placeholder="' + esc(t('review_ph')) + '" data-bind="rate.' + id + '.text">' + esc(r.text) + '</textarea>' +
+      '<label class="check"><input type="checkbox" data-bind-check="rate.' + id + '.block"' + (r.block ? ' checked' : '') + '>' + esc(t(b.iAmDriver ? 'block_passenger' : 'block_driver')) + '</label>' +
+      '<div class="info">' + esc(t('review_fair')) + '</div>' +
+      (r.complaint ? '<textarea class="in" rows="3" aria-label="' + esc(t('complaint')) + '" placeholder="' + esc(t('complaint_ph')) + '" data-bind="rate.' + id + '.ctext">' + esc(r.ctext) + '</textarea><button class="btn danger" data-act="sendComplaint">' + esc(t('complaint_send')) + '</button>' : '') +
+      '<div class="btns push"><button class="btn big" style="flex:2" data-act="submit">' + esc(t('send')) + '</button>' +
+      (r.complaint ? '' : '<button class="btn big danger" data-act="complain">' + esc(t('complaint')) + '</button>') + '</div>');
+    ACT = {
+      star(el) { r.stars = Number(el.dataset.v); rerender(); },
+      tag(el) { r.tags[el.dataset.v] = !r.tags[el.dataset.v]; rerender(); },
+      complain() { r.complaint = true; rerender(); },
+      async sendComplaint(el) {
+        el.disabled = true;
+        try { await api('complaint.create', { bookingId: id, text: r.ctext }); toast(t('complaint_ok')); r.complaint = false; rerender(); } catch (e) { el.disabled = false; fail(e); }
+      },
+      async submit(el) {
+        el.disabled = true;
+        try {
+          await api('review.create', { bookingId: id, stars: r.stars, tags: Object.keys(r.tags).filter((k) => r.tags[k]), text: r.text, block: r.block });
+          haptic(); toast(t('thanks')); go('');
+        } catch (e) { el.disabled = false; fail(e); }
+      },
+    };
+  }
+
+  // Мои точки.
+  async function viewPlaces() {
+    if (!S.me) { try { await loadMe(); } catch (e) { return mountError(e); } }
+    const places = S.me.places || [];
+    mount(back('#/') + '<h1>' + esc(t('my_places')) + '</h1><p class="sub">' + esc(t('places_why')) + '</p>' +
+      '<div class="list">' + (places.length ? places.map((p) => '<div class="card"><div class="row"><div class="thumb">' +
+        (p.photo_id ? '<img alt="" hidden data-photo="' + esc(p.photo_id) + '">' : pinIcon()) + '</div><div style="display:flex;flex-direction:column;gap:2px;min-width:0"><b>' + esc(p.title) + '</b><span class="small">' + esc(p.note) + '</span></div></div>' +
+        '<div class="btns"><a class="btn small" href="#/place/' + p.id + '">' + esc(t('edit')) + '</a><button class="btn small" style="color:var(--bad)" data-act="del" data-id="' + p.id + '">' + esc(t('delete')) + '</button></div></div>').join('')
+        : '<div class="empty">' + esc(t('no_places')) + '</div>') + '</div>' +
+      '<a class="btn big push" href="#/place/new">' + esc(t('place_add')) + '</a>');
+    hydratePhotos();
+    // Фото своих точек кешируем на телефоне — они нужны, когда нет сети.
+    places.forEach(async (p) => { if (p.photo_id && !LS.get('ph:' + p.photo_id, null)) { try { LS.set('ph:' + p.photo_id, await photoUrl(p.photo_id)); } catch (_) {} } });
+    ACT = {
+      async del(el) {
+        if (!(await ask(t('delete_q')))) return;
+        try { await api('place.delete', { id: el.dataset.id }); await loadMe(); rerender(); } catch (e) { fail(e); }
+      },
+    };
+  }
+
+  async function viewPlace(pid) {
+    if (!S.me) { try { await loadMe(); } catch (e) { return mountError(e); } }
+    const d = S.draft.place;
+    if (d.forId !== pid) {
+      const p = (S.me.places || []).find((x) => x.id === pid);
+      S.draft.place = p ? { forId: pid, pt: { lat: p.lat, lng: p.lng, label: p.title, note: p.note, photoId: p.photo_id } } : { forId: pid, pt: {} };
+    }
+    const pd = S.draft.place.pt;
+    mount(back('#/places') + '<h1>' + esc(pid === 'new' ? t('place_add') : t('edit')) + '</h1>' +
+      pointField('place.pt', t('place_where'), { label: true, note: true }) +
+      '<div class="info">' + esc(t('place_tip')) + '</div>' +
+      '<button class="btn big push" data-act="save">' + esc(t('save')) + '</button>');
+    hydratePhotos();
+    ACT = Object.assign({}, pointActs, {
+      async save(el) {
+        if (!hasPt(pd)) return toast(t('need_point'));
+        el.disabled = true;
+        try {
+          const r = await api('place.save', {
+            id: pid === 'new' ? undefined : pid, title: pd.label || t('home_place'), note: pd.note || '',
+            lat: pd.lat, lng: pd.lng, photo: pd.photo || undefined, keepPhotoId: pd.photo ? undefined : pd.photoId || undefined,
+          });
+          if (pd.photo && r.photoId) LS.set('ph:' + r.photoId, pd.photo);
+          S.draft.place = {};
+          await loadMe(); haptic(); history.back();
+        } catch (e) { el.disabled = false; fail(e); }
+      },
+    });
+  }
+
+  // ───────── роутер ─────────
+  const routes = { '': viewHome, register: viewRegister, request: viewRequest, matches: viewMatches, drive: viewDrive, ride: viewRide, trip: viewTrip, rate: viewRate, places: viewPlaces, place: viewPlace };
+  let current = null;
+  function go(path) { location.hash = '#/' + path; }
+  function mount(html) { app.innerHTML = html; }
+  function mountError(e) {
+    mount('<div class="warn" style="margin-top:24px">' + esc(errText(e)) + '</div><button class="btn line" data-act="retry">' + esc(t('retry')) + '</button>');
+    ACT = { retry: rerender };
+  }
+  function parse() { const parts = location.hash.replace(/^#\/?/, '').split('/'); return { name: parts[0] || '', args: parts.slice(1) }; }
+  async function render() {
+    S.timers.forEach(clearInterval); S.timers = []; S.onOutbox = null; ACT = {};
+    document.querySelectorAll('.sheet').forEach((x) => x.remove());
+    app.classList.remove('full');
+    document.documentElement.lang = lang;
+    const r = parse();
+    current = r;
+    if (tg && tg.BackButton) { try { if (r.name) tg.BackButton.show(); else tg.BackButton.hide(); } catch (_) {} }
+    const view = routes[r.name] || viewHome;
+    if (r.name && !['register', 'place', 'places'].includes(r.name) && S.me && !S.me.user.registered) return go('register');
+    window.scrollTo(0, 0);
+    try { await view(...r.args); } catch (e) { mountError(e); }
+  }
+  // Перерисовать текущий экран, сохранив введённые данные (они живут в S.draft).
+  function rerender() {
+    const r = current || parse();
+    const y = window.scrollY;
+    if (r.name === 'trip') return;
+    Promise.resolve((routes[r.name] || viewHome)(...r.args)).then(() => window.scrollTo(0, y));
+  }
+
+  // Делегирование событий: кнопки с data-act и поля с data-bind.
+  document.addEventListener('click', (e) => {
+    const el = e.target.closest('[data-act]');
+    if (!el || el.closest('.sheet')) return;
+    const fn = ACT[el.dataset.act];
+    if (fn) { e.preventDefault(); fn(el, e); }
+  });
+  const onField = (e) => {
+    const el = e.target;
+    if (el.dataset.bind) set(el.dataset.bind, el.value);
+    if (el.dataset.bindCheck) set(el.dataset.bindCheck, el.checked);
+  };
+  document.addEventListener('input', onField);
+  document.addEventListener('change', onField);
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && e.target.id === 'msg' && ACT.send) { e.preventDefault(); ACT.send(); }
+  });
+  window.addEventListener('hashchange', render);
+
+  // ───────── запуск ─────────
+  document.body.classList.add('s-' + season());
+  if (tg) {
+    try {
+      tg.ready(); tg.expand();
+      const bg = getComputedStyle(document.body).getPropertyValue('--bg').trim();
+      if (tg.setHeaderColor) tg.setHeaderColor(bg);
+      if (tg.setBackgroundColor) tg.setBackgroundColor(bg);
+      if (tg.disableVerticalSwipes) tg.disableVerticalSwipes();
+      tg.BackButton.onClick(() => history.back());
+      const sp = tg.initDataUnsafe && tg.initDataUnsafe.start_param; // переход по ссылке из уведомления
+      if (sp && !location.hash) location.hash = '#/' + sp.replace(/_/g, '/');
+    } catch (_) {}
+  }
+  if (!initData) {
+    mount('<div class="hero"><h1>' + esc(t('app_name')) + '</h1><p>' + esc(t('open_in_tg')) + '</p></div>');
+  } else {
+    render();
+    flush();
+  }
+})();

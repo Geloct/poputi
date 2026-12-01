@@ -1,0 +1,237 @@
+// Тесты серверной функции на настоящей Postgres.
+// Запуск: POPUTI_TEST=1 DB_URL=postgres://... deno test -A tests/server_test.ts
+import postgres from "npm:postgres@3.4.5";
+function assert(cond: unknown, msg = "assertion failed"): asserts cond {
+  if (!cond) throw new Error(msg);
+}
+function assertEquals(a: unknown, b: unknown, msg = "") {
+  const sa = JSON.stringify(a), sb = JSON.stringify(b);
+  if (sa !== sb) throw new Error(`${msg} expected ${sb}, got ${sa}`);
+}
+
+Deno.env.set("POPUTI_TEST", "1");
+const mod = await import("../supabase/functions/poputi/index.ts");
+const { createApp, signInitData, detour, priceCap, routeKm } = mod;
+
+const BOT = "123456:TEST-TOKEN";
+const SECRET = "hook-secret";
+const DB_URL = Deno.env.get("DB_URL") ?? "postgres://postgres:test@localhost:5432/poputi_test";
+
+const sql = postgres(DB_URL, { onnotice: () => {} });
+await sql.unsafe("drop schema if exists poputi cascade");
+await sql.unsafe(await Deno.readTextFile(new URL("../supabase/migrations/001_init.sql", import.meta.url)));
+
+const sent: { chat: number; text: string }[] = [];
+const app = createApp({
+  sql, botToken: BOT, webhookSecret: SECRET, appUrl: "https://example.test/app", fuelPrice: 60,
+  sendTelegram: async (chat: number, text: string) => { sent.push({ chat, text }); },
+});
+
+async function initFor(id: number, name: string, ageSec = 0) {
+  return await signInitData({
+    auth_date: String(Math.floor(Date.now() / 1000) - ageSec),
+    query_id: "AAA",
+    user: JSON.stringify({ id, first_name: name, language_code: "ru" }),
+  }, BOT);
+}
+async function call(id: number, action: string, params: unknown = {}, name = "U" + id) {
+  const res = await app(new Request("https://x/functions/v1/poputi/api", {
+    method: "POST", body: JSON.stringify({ initData: await initFor(id, name), action, params }),
+  }));
+  return await res.json();
+}
+async function ok(id: number, action: string, params: unknown = {}, name?: string) {
+  const r = await call(id, action, params, name);
+  if (!r.ok) throw new Error(`${action} -> ${r.error}`);
+  return r.data;
+}
+async function err(id: number, action: string, params: unknown = {}) {
+  const r = await call(id, action, params);
+  assertEquals(r.ok, false, `${action} should fail`);
+  return r.error as string;
+}
+async function bot(update: unknown, secret = SECRET) {
+  return await app(new Request("https://x/functions/v1/poputi/bot", {
+    method: "POST", headers: { "x-telegram-bot-api-secret-token": secret }, body: JSON.stringify(update),
+  }));
+}
+const contact = (from: number, owner: number, phone: string) =>
+  ({ message: { from: { id: from, first_name: "X" }, contact: { user_id: owner, phone_number: phone } } });
+
+// Точки в Днепре: водитель едет с правого берега в центр, пассажир — почти по пути.
+const A = { lat: 48.4300, lng: 34.9850, label: "ж/м Победа" };
+const B = { lat: 48.4647, lng: 35.0462, label: "Центр" };
+const P = { lat: 48.4335, lng: 34.9905, note: "у супермаркета, синий навес" };
+const D = { lat: 48.4620, lng: 35.0400, label: "пр. Яворницкого" };
+const FAR = { lat: 48.5200, lng: 34.8800, note: "далеко в стороне" };
+const TINY_JPEG = "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AKp//2Q==";
+
+const DRIVER = 1001, PASS = 2002, STRANGER = 3003;
+const soon = () => Date.now() + 20 * 60000;
+
+Deno.test("геометрия: крюк и предел цены", () => {
+  const d = detour(A, B, P, D);
+  assert(d.detourMin <= 3, `крюк ${d.detourMin}`);
+  const far = detour(A, B, FAR, D);
+  assert(far.detourMin > 10, `дальний крюк ${far.detourMin}`);
+  assertEquals(priceCap(0.5, 60), 20); // минимум
+  assertEquals(priceCap(10, 60), 50); // 10 км * 0.08 л * 60 грн = 48 → 50
+  assert(routeKm(A, B) > 5);
+});
+
+Deno.test("вход: подделанная и просроченная подпись отклоняются", async () => {
+  const bad = await app(new Request("https://x/poputi/api", {
+    method: "POST", body: JSON.stringify({ initData: (await initFor(1, "A")).replace("A", "B"), action: "me.get" }),
+  }));
+  assertEquals(bad.status, 401);
+  const old = await app(new Request("https://x/poputi/api", {
+    method: "POST", body: JSON.stringify({ initData: await initFor(1, "A", 3 * 86400), action: "me.get" }),
+  }));
+  assertEquals((await old.json()).error, "auth_expired");
+  const hook = await bot({ message: { from: { id: 1, first_name: "x" }, text: "/start" } }, "wrong");
+  assertEquals(hook.status, 401);
+});
+
+Deno.test("полный сценарий поездки", async () => {
+  for (const [id, n] of [[DRIVER, "Олег"], [PASS, "Марина"], [STRANGER, "Чужой"]] as const) await ok(id, "me.get", {}, n);
+
+  // Регистрация без номера невозможна; чужой контакт не засчитывается.
+  assertEquals(await err(PASS, "me.save", { firstName: "Марина", role: "passenger", rulesAccepted: true }), "phone_required");
+  await bot(contact(PASS, 999, "+380501112233"));
+  assertEquals((await ok(PASS, "me.get")).user.phoneVerified, false);
+  for (const id of [DRIVER, PASS, STRANGER]) await bot(contact(id, id, `+38050000${id}`));
+  assertEquals((await ok(PASS, "me.get")).user.phoneVerified, true);
+
+  assertEquals(await err(DRIVER, "me.save", { firstName: "Олег", role: "driver", rulesAccepted: true, car: { makeModel: "", color: "", plate: "", seats: 3 } }), "car_required");
+  await ok(DRIVER, "me.save", { firstName: "Олег", role: "driver", rulesAccepted: true, car: { makeModel: "Skoda Octavia", color: "серая", plate: "ae 1234 xx", seats: 3 } });
+  await ok(PASS, "me.save", { firstName: "Марина", role: "passenger", rulesAccepted: true });
+  await ok(STRANGER, "me.save", { firstName: "Чужой", role: "passenger", rulesAccepted: true });
+
+  // Сохранённая точка с фото.
+  const place = await ok(PASS, "place.save", { title: "Дом", note: P.note, lat: P.lat, lng: P.lng, photo: TINY_JPEG });
+  assert(place.photoId);
+  assertEquals(await err(PASS, "place.save", { title: "Киев", lat: 50.45, lng: 30.52 }), "outside_city");
+
+  // Маршрут водителя: цена выше предела отклоняется.
+  assertEquals(await err(DRIVER, "ride.create", { from: A, to: B, departAt: soon(), seats: 2, price: 500 }), "price_over_cap");
+  assertEquals(await err(DRIVER, "ride.create", { from: A, to: B, departAt: soon(), seats: 5, price: 40 }), "bad_seats");
+  const ride = await ok(DRIVER, "ride.create", { from: A, to: B, departAt: soon(), seats: 2, price: 40, maxDetourMin: 5 });
+
+  // Поиск: по пути — находит, далеко в стороне — нет, свой маршрут не показывается.
+  const found = await ok(PASS, "search", { pickup: P, drop: D, at: soon() + 3 * 60000 });
+  assertEquals(found.results.length, 1);
+  assertEquals(found.results[0].driver.name, "Олег");
+  assertEquals(found.results[0].driver.isNew, true);
+  assertEquals((await ok(PASS, "search", { pickup: FAR, drop: D, at: soon() })).results.length, 0);
+  assertEquals((await ok(DRIVER, "search", { pickup: P, drop: D, at: soon() })).results.length, 0);
+
+  // Запрос пассажира с точкой и фото; повторный запрос на тот же маршрут запрещён.
+  const cap = found.results[0].cap;
+  assertEquals(await err(PASS, "booking.create", { rideId: ride.id, pickup: { ...P, placeId: place.id }, drop: D, price: cap + 50 }), "price_over_cap");
+  const bk = await ok(PASS, "booking.create", { rideId: ride.id, pickup: { ...P, placeId: place.id }, drop: D, price: 25 });
+  assertEquals(await err(PASS, "booking.create", { rideId: ride.id, pickup: P, drop: D, price: 25 }), "already_requested");
+  assert(sent.some((s) => s.chat === DRIVER && s.text.includes("Марина")), "водитель получил уведомление");
+
+  // До согласия номер и госномер скрыты.
+  const before = await ok(PASS, "booking.get", { id: bk.id });
+  assertEquals(before.other.phone, null);
+  assertEquals(before.car.plate, null);
+
+  // Водитель видит запрос и фото точки посадки; чужой — нет.
+  const rideView = await ok(DRIVER, "ride.get", { id: ride.id });
+  assertEquals(rideView.bookings.length, 1);
+  assert(rideView.bookings[0].hasPhoto);
+  const drvBooking = await ok(DRIVER, "booking.get", { id: bk.id });
+  assert((await ok(DRIVER, "photo.get", { id: drvBooking.booking.pickup.photoId })).dataUrl.startsWith("data:image/jpeg"));
+  assertEquals(await err(STRANGER, "photo.get", { id: drvBooking.booking.pickup.photoId }), "not_found");
+  assertEquals(await err(STRANGER, "booking.get", { id: bk.id }), "forbidden");
+
+  // Торг: водитель предлагает 30, пассажир соглашается.
+  assertEquals(await err(PASS, "booking.respond", { id: bk.id, action: "accept" }), "forbidden");
+  await ok(DRIVER, "booking.respond", { id: bk.id, action: "counter", price: 30 });
+  await ok(PASS, "booking.answer", { id: bk.id, accept: true });
+  const after = await ok(PASS, "booking.get", { id: bk.id });
+  assertEquals(after.booking.status, "accepted");
+  assertEquals(after.booking.price, 30);
+  assertEquals(after.other.phone, `+38050000${DRIVER}`);
+  assertEquals(after.car.plate, "AE 1234 XX");
+  assertEquals((await ok(DRIVER, "ride.get", { id: ride.id })).ride.seatsLeft, 1);
+
+  // Чат: повтор из офлайн-очереди не создаёт дубль; гео с подменой помечается.
+  const cid = crypto.randomUUID();
+  await ok(PASS, "msg.send", { bookingId: bk.id, clientId: cid, kind: "text", text: "Стою под навесом" });
+  const again = await ok(PASS, "msg.send", { bookingId: bk.id, clientId: cid, kind: "text", text: "Стою под навесом" });
+  assertEquals(again.duplicate, true);
+  await ok(PASS, "msg.send", { bookingId: bk.id, clientId: crypto.randomUUID(), kind: "geo", lat: 50.45, lng: 30.52, accuracy: 20, takenAt: Date.now() });
+  await ok(PASS, "msg.send", { bookingId: bk.id, clientId: crypto.randomUUID(), kind: "geo", lat: P.lat, lng: P.lng, accuracy: 12, takenAt: Date.now() });
+  await ok(PASS, "msg.send", { bookingId: bk.id, clientId: crypto.randomUUID(), kind: "photo", photo: TINY_JPEG });
+  await ok(PASS, "msg.send", { bookingId: bk.id, clientId: crypto.randomUUID(), kind: "arrived" });
+  const chat = await ok(DRIVER, "booking.get", { id: bk.id });
+  assertEquals(chat.messages.length, 5);
+  assertEquals(chat.messages[1].suspicious, true);
+  assertEquals(chat.messages[2].suspicious, false);
+  assert((await ok(DRIVER, "photo.get", { id: chat.messages[3].photoId })).dataUrl);
+  const newer = await ok(DRIVER, "booking.get", { id: bk.id, after: chat.messages[2].id });
+  assertEquals(newer.messages.length, 2);
+
+  // Отзывы: до завершения нельзя; отзыв скрыт, пока не оценит вторая сторона.
+  assertEquals(await err(PASS, "review.create", { bookingId: bk.id, stars: 5 }), "bad_state");
+  await ok(PASS, "booking.finish", { id: bk.id });
+  await ok(PASS, "review.create", { bookingId: bk.id, stars: 5, tags: ["on_time", "polite", "hacker_tag"] });
+  assertEquals(await err(PASS, "review.create", { bookingId: bk.id, stars: 1 }), "already_reviewed");
+  assertEquals((await ok(DRIVER, "me.get")).rating.reviews, 0);
+  await ok(DRIVER, "review.create", { bookingId: bk.id, stars: 4, tags: ["easy_to_find"] });
+  const drvMe = await ok(DRIVER, "me.get");
+  assertEquals(drvMe.rating.reviews, 1);
+  assertEquals(drvMe.rating.rating, 5);
+  assertEquals(drvMe.rating.tags.map((t: { tag: string }) => t.tag).sort(), ["on_time", "polite"]);
+});
+
+Deno.test("лимит 4 попутчика в день у водителя", async () => {
+  const drv = 4004;
+  await ok(drv, "me.get", {}, "Лимит");
+  await bot(contact(drv, drv, "+380504004004"));
+  await ok(drv, "me.save", { firstName: "Лимит", role: "driver", rulesAccepted: true, car: { makeModel: "Lanos", color: "белый", plate: "AE0000AA", seats: 4 } });
+  const ride = await ok(drv, "ride.create", { from: A, to: B, departAt: soon(), seats: 4, price: 40 });
+  const ids: string[] = [];
+  for (let i = 0; i < 5; i++) {
+    const pid = 5000 + i;
+    await ok(pid, "me.get", {}, "П" + i);
+    await bot(contact(pid, pid, `+38067${pid}`));
+    await ok(pid, "me.save", { firstName: "П" + i, role: "passenger", rulesAccepted: true });
+    ids.push((await ok(pid, "booking.create", { rideId: ride.id, pickup: P, drop: D, price: 25 })).id);
+  }
+  for (let i = 0; i < 4; i++) await ok(drv, "booking.respond", { id: ids[i], action: "accept" });
+  // Места кончились раньше лимита; проверяем лимит на новом маршруте.
+  const ride2 = await ok(drv, "ride.create", { from: A, to: B, departAt: soon() + 60000, seats: 1, price: 40 });
+  const b2 = await ok(5004, "booking.create", { rideId: ride2.id, pickup: P, drop: D, price: 25 });
+  assertEquals(await err(drv, "booking.respond", { id: b2.id, action: "accept" }), "daily_limit");
+});
+
+Deno.test("жалобы от трёх людей ставят аккаунт на паузу, блокировка скрывает маршруты", async () => {
+  const bad = 6006;
+  await ok(bad, "me.get", {}, "Грубиян");
+  await bot(contact(bad, bad, "+380506006006"));
+  await ok(bad, "me.save", { firstName: "Грубиян", role: "driver", rulesAccepted: true, car: { makeModel: "Golf", color: "чёрный", plate: "AE6666AA", seats: 3 } });
+  const ride = await ok(bad, "ride.create", { from: A, to: B, departAt: soon(), seats: 3, price: 40 });
+  const victims = [7001, 7002, 7003];
+  for (const v of victims) {
+    await ok(v, "me.get", {}, "Ж" + v);
+    await bot(contact(v, v, `+38050${v}`));
+    await ok(v, "me.save", { firstName: "Ж" + v, role: "passenger", rulesAccepted: true });
+    const b = await ok(v, "booking.create", { rideId: ride.id, pickup: P, drop: D, price: 25 });
+    await ok(v, "complaint.create", { bookingId: b.id, text: "грубил" });
+    // Пожаловавшийся больше не видит этого водителя.
+    assertEquals((await ok(v, "search", { pickup: P, drop: D, at: soon() })).results.filter((r: { driver: { id: number } }) => r.driver.id === bad).length, 0);
+  }
+  assertEquals(await err(bad, "ride.create", { from: A, to: B, departAt: soon(), seats: 1, price: 40 }), "paused");
+  const [u] = await sql`select paused from poputi.users where id = ${bad}`;
+  assertEquals(u.paused, true);
+});
+
+Deno.test("health отвечает и прибирает", async () => {
+  const res = await app(new Request("https://x/functions/v1/poputi/health"));
+  assertEquals((await res.json()).ok, true);
+});
+
+globalThis.addEventListener("unload", () => sql.end());

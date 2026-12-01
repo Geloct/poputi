@@ -1,0 +1,881 @@
+// «По пути» — серверная функция (Supabase Edge Function, Deno).
+// Один файл, чтобы его можно было вставить в редактор Supabase без терминала.
+//
+// Адреса:
+//   POST .../poputi/api     — запросы мини-приложения (вход проверяется по подписи Telegram)
+//   POST .../poputi/bot     — вебхук Telegram-бота (проверяется секретным заголовком)
+//   GET  .../poputi/health  — проверка, что всё живо (и чтобы бесплатный проект не засыпал)
+//
+// Секреты (Supabase → Edge Functions → Secrets):
+//   BOT_TOKEN       — токен бота от @BotFather
+//   WEBHOOK_SECRET  — любая длинная случайная строка (та же — в адресе установки вебхука)
+//   APP_URL         — адрес мини-приложения (https://…)
+//   FUEL_PRICE_UAH  — текущая цена литра бензина, грн (например 58.5)
+// SUPABASE_DB_URL Supabase задаёт сам.
+
+import postgres from "npm:postgres@3.4.5";
+
+// ───────────────────────── настройки ─────────────────────────
+
+export const CFG = {
+  roadFactor: 1.3,            // дорога длиннее прямой линии примерно на 30%
+  speedMPerMin: 25000 / 60,   // средняя скорость по городу ~25 км/ч
+  litersPerKm: 0.08,          // расход 8 л на 100 км
+  minPrice: 20,               // минимальная цена, грн
+  driverDailyLimit: 4,        // не больше 4 попутчиков в день: это подвоз, а не работа такси
+  complaintsToPause: 3,       // жалобы от 3 разных людей за 30 дней — аккаунт на проверку
+  newbieReviews: 3,           // до 3 отзывов человек «новичок», фильтр по рейтингу к нему не применяется
+  initDataMaxAgeSec: 24 * 3600,
+  maxPhotoBytes: 350_000,
+  maxText: 500,
+  cityCenter: { lat: 48.4647, lng: 35.0462 }, // Днепр
+  cityRadiusKm: 40,
+  searchBeforeMin: 20,        // водитель может забрать на 20 мин раньше желаемого
+  searchAfterMin: 45,         // …или до 45 мин позже
+};
+
+export const TAGS = {
+  good: ["on_time", "polite", "safe_driving", "clean_car", "easy_to_find"],
+  bad: ["late", "rude", "dangerous", "price_up", "no_show", "hard_to_find"],
+};
+const ALL_TAGS = new Set([...TAGS.good, ...TAGS.bad]);
+
+// ───────────────────────── география и цена ─────────────────────────
+
+export type Pt = { lat: number; lng: number };
+
+export function distM(a: Pt, b: Pt): number {
+  const R = 6371000;
+  const toRad = (d: number) => (d * Math.PI) / 180;
+  const dLat = toRad(b.lat - a.lat);
+  const dLng = toRad(b.lng - a.lng);
+  const s = Math.sin(dLat / 2) ** 2 +
+    Math.cos(toRad(a.lat)) * Math.cos(toRad(b.lat)) * Math.sin(dLng / 2) ** 2;
+  return 2 * R * Math.asin(Math.min(1, Math.sqrt(s)));
+}
+
+// Сколько лишнего проедет водитель A→B, если заберёт в P и высадит в D.
+export function detour(a: Pt, b: Pt, p: Pt, d: Pt) {
+  const AB = distM(a, b), AP = distM(a, p), PD = distM(p, d), DB = distM(d, b);
+  const extraM = Math.max(0, AP + PD + DB - AB) * CFG.roadFactor;
+  return {
+    detourMin: Math.round(extraM / CFG.speedMPerMin),
+    toPickupMin: Math.round((AP * CFG.roadFactor) / CFG.speedMPerMin),
+    passengerKm: (PD * CFG.roadFactor) / 1000,
+    extraKm: extraM / 1000,
+  };
+}
+
+// Предел цены = стоимость топлива на отрезок пассажира плюс крюк, округлённая вверх до 5 грн.
+export function priceCap(km: number, fuelPrice: number): number {
+  const raw = km * CFG.litersPerKm * fuelPrice;
+  return Math.max(CFG.minPrice, Math.ceil(raw / 5) * 5);
+}
+
+export function routeKm(a: Pt, b: Pt): number {
+  return (distM(a, b) * CFG.roadFactor) / 1000;
+}
+
+export function inCity(p: Pt): boolean {
+  return distM(p, CFG.cityCenter) <= CFG.cityRadiusKm * 1000;
+}
+
+// ───────────────────────── проверка входа через Telegram ─────────────────────────
+
+const enc = new TextEncoder();
+
+// Возвращаем ArrayBuffer: так код проходит проверку типов и в новых, и в старых версиях TypeScript.
+async function hmac(key: BufferSource, data: BufferSource): Promise<ArrayBuffer> {
+  const k = await crypto.subtle.importKey("raw", key, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  return await crypto.subtle.sign("HMAC", k, data);
+}
+
+const toHex = (b: ArrayBuffer) => [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, "0")).join("");
+
+function safeEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let r = 0;
+  for (let i = 0; i < a.length; i++) r |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return r === 0;
+}
+
+export type TgUser = { id: number; first_name?: string; username?: string; language_code?: string };
+
+// Подписывает данные так же, как Telegram. Нужно для тестов и локального запуска.
+export async function signInitData(fields: Record<string, string>, botToken: string): Promise<string> {
+  const dcs = Object.keys(fields).sort().map((k) => `${k}=${fields[k]}`).join("\n");
+  const secret = await hmac(enc.encode("WebAppData"), enc.encode(botToken));
+  const hash = toHex(await hmac(secret, enc.encode(dcs)));
+  const p = new URLSearchParams(fields);
+  p.set("hash", hash);
+  return p.toString();
+}
+
+export async function checkInitData(initData: string, botToken: string, nowSec: number): Promise<TgUser> {
+  const params = new URLSearchParams(initData || "");
+  const hash = params.get("hash");
+  if (!hash) throw new AppError("auth", 401);
+  params.delete("hash");
+  const dcs = [...params.entries()]
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([k, v]) => `${k}=${v}`)
+    .join("\n");
+  const secret = await hmac(enc.encode("WebAppData"), enc.encode(botToken));
+  const expected = toHex(await hmac(secret, enc.encode(dcs)));
+  if (!safeEqual(expected, hash)) throw new AppError("auth", 401);
+  const authDate = Number(params.get("auth_date") || 0);
+  if (!authDate || nowSec - authDate > CFG.initDataMaxAgeSec) throw new AppError("auth_expired", 401);
+  const user = JSON.parse(params.get("user") || "null");
+  if (!user || typeof user.id !== "number") throw new AppError("auth", 401);
+  return user;
+}
+
+// ───────────────────────── общее ─────────────────────────
+
+export class AppError extends Error {
+  constructor(public code: string, public status = 400) {
+    super(code);
+  }
+}
+
+// deno-lint-ignore no-explicit-any
+type Any = any;
+
+function str(v: unknown, max = CFG.maxText): string {
+  return String(v ?? "").trim().slice(0, max);
+}
+function num(v: unknown): number {
+  const n = Number(v);
+  if (!Number.isFinite(n)) throw new AppError("bad_request");
+  return n;
+}
+function pt(v: Any): Pt {
+  const p = { lat: num(v?.lat), lng: num(v?.lng) };
+  if (Math.abs(p.lat) > 90 || Math.abs(p.lng) > 180) throw new AppError("bad_request");
+  if (!inCity(p)) throw new AppError("outside_city");
+  return p;
+}
+function uuid(v: unknown): string {
+  const s = String(v ?? "");
+  if (!/^[0-9a-f-]{36}$/i.test(s)) throw new AppError("bad_request");
+  return s;
+}
+
+function parseDataUrl(dataUrl: string): { mime: string; bytes: Uint8Array } {
+  const m = /^data:(image\/(?:jpeg|webp|png));base64,([A-Za-z0-9+/=]+)$/.exec(dataUrl || "");
+  if (!m) throw new AppError("bad_photo");
+  const bin = atob(m[2]);
+  if (bin.length > CFG.maxPhotoBytes) throw new AppError("photo_too_big");
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return { mime: m[1], bytes };
+}
+function toDataUrl(mime: string, bytes: Uint8Array): string {
+  let s = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return `data:${mime};base64,${btoa(s)}`;
+}
+
+// Короткие тексты уведомлений бота.
+const NOTE: Record<string, Record<string, string>> = {
+  uk: {
+    open: "Відкрити «По дорозі»",
+    start: "Привіт! «По дорозі» — сусіди підвозять тих, кому в той самий бік. Натисніть кнопку нижче.",
+    phone_ok: "Дякуємо, номер підтверджено. Поверніться в застосунок.",
+    phone_not_yours: "Надішліть, будь ласка, свій власний номер.",
+    booking_new: "Новий запит на ваш маршрут: {name}, {price} грн.",
+    booking_accepted: "Вас беруть у поїздку! Водій: {name}. Домовтеся в чаті, де зустрітися.",
+    booking_declined: "На жаль, цього разу водій ({name}) не може вас взяти.",
+    booking_countered: "Водій ({name}) пропонує ціну {price} грн.",
+    counter_accepted: "Пасажир ({name}) погоджується на вашу ціну.",
+    counter_declined: "Пасажир ({name}) відмовляється від вашої ціни.",
+    booking_cancelled: "Поїздку скасовано ({name}).",
+    ride_cancelled: "Водій скасував маршрут.",
+    msg_new: "{name}: нове повідомлення в чаті поїздки.",
+    arrived: "{name}: «Я на місці».",
+    paused: "Акаунт на перевірці після скарг. Напишіть у підтримку.",
+  },
+  ru: {
+    open: "Открыть «По пути»",
+    start: "Привет! «По пути» — соседи подвозят тех, кому в ту же сторону. Нажмите кнопку ниже.",
+    phone_ok: "Спасибо, номер подтверждён. Вернитесь в приложение.",
+    phone_not_yours: "Пожалуйста, отправьте свой собственный номер.",
+    booking_new: "Новый запрос на ваш маршрут: {name}, {price} грн.",
+    booking_accepted: "Вас берут в поездку! Водитель: {name}. Договоритесь в чате, где встретиться.",
+    booking_declined: "К сожалению, в этот раз водитель ({name}) не может вас взять.",
+    booking_countered: "Водитель ({name}) предлагает цену {price} грн.",
+    counter_accepted: "Пассажир ({name}) согласен на вашу цену.",
+    counter_declined: "Пассажир ({name}) отказывается от вашей цены.",
+    booking_cancelled: "Поездка отменена ({name}).",
+    ride_cancelled: "Водитель отменил маршрут.",
+    msg_new: "{name}: новое сообщение в чате поездки.",
+    arrived: "{name}: «Я на месте».",
+    paused: "Аккаунт на проверке после жалоб. Напишите в поддержку.",
+  },
+};
+function note(lang: string, key: string, vars: Record<string, string | number> = {}): string {
+  const s = (NOTE[lang] || NOTE.uk)[key] || key;
+  return s.replace(/\{(\w+)\}/g, (_, k) => String(vars[k] ?? ""));
+}
+
+// ───────────────────────── приложение ─────────────────────────
+
+export type Deps = {
+  sql: ReturnType<typeof postgres>;
+  botToken: string;
+  webhookSecret: string;
+  appUrl: string;
+  fuelPrice: number;
+  now?: () => Date;
+  sendTelegram?: (chatId: number, text: string, buttonUrl?: string, buttonText?: string) => Promise<void>;
+};
+
+export function createApp(deps: Deps) {
+  const { sql } = deps;
+  const now = deps.now ?? (() => new Date());
+
+  const send = deps.sendTelegram ?? (async (chatId, text, buttonUrl, buttonText) => {
+    const body: Any = { chat_id: chatId, text };
+    if (buttonUrl) body.reply_markup = { inline_keyboard: [[{ text: buttonText, web_app: { url: buttonUrl } }]] };
+    const ctl = new AbortController();
+    const t = setTimeout(() => ctl.abort(), 3000);
+    try {
+      await fetch(`https://api.telegram.org/bot${deps.botToken}/sendMessage`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+        signal: ctl.signal,
+      });
+    } catch (_) {
+      // уведомление не критично: данные уже сохранены
+    } finally {
+      clearTimeout(t);
+    }
+  });
+
+  async function notify(userId: number, key: string, vars: Record<string, string | number> = {}, path = "") {
+    const [u] = await sql`select lang from poputi.users where id = ${userId}`;
+    const lang = u?.lang || "uk";
+    const url = deps.appUrl ? deps.appUrl + (path ? `#${path}` : "") : undefined;
+    await send(userId, note(lang, key, vars), url, note(lang, "open"));
+  }
+
+  // ── рейтинг и профиль ──
+
+  async function ratingOf(userId: number) {
+    const [r] = await sql`select rating, reviews from poputi.user_ratings where user_id = ${userId}`;
+    const tags = await sql`
+      select tag, count(*)::int as n
+      from poputi.visible_reviews v, unnest(v.tags) as tag
+      where v.target_id = ${userId}
+      group by tag order by n desc, tag limit 3`;
+    const reviews = r?.reviews ?? 0;
+    return {
+      rating: r ? Number(r.rating) : null,
+      reviews,
+      isNew: reviews < CFG.newbieReviews,
+      tags: tags.map((t: Any) => ({ tag: t.tag, n: t.n })),
+    };
+  }
+
+  async function getUser(id: number) {
+    const [u] = await sql`select * from poputi.users where id = ${id}`;
+    if (!u) throw new AppError("not_registered", 403);
+    return u;
+  }
+
+  function assertActive(u: Any) {
+    if (u.paused) throw new AppError("paused", 403);
+  }
+  function assertRegistered(u: Any) {
+    if (!u.registered_at || !u.phone_verified_at) throw new AppError("not_registered", 403);
+    assertActive(u);
+  }
+
+  async function isBlocked(a: number, b: number) {
+    const [r] = await sql`
+      select 1 from poputi.blocks
+      where (user_id = ${a} and blocked_id = ${b}) or (user_id = ${b} and blocked_id = ${a}) limit 1`;
+    return !!r;
+  }
+
+  async function savePhoto(owner: number, kind: "place" | "chat", dataUrl: string): Promise<string> {
+    const { mime, bytes } = parseDataUrl(dataUrl);
+    const [p] = await sql`
+      insert into poputi.photos (owner_id, kind, mime, data) values (${owner}, ${kind}, ${mime}, ${bytes})
+      returning id`;
+    return p.id;
+  }
+
+  async function bookingFor(userId: number, bookingId: string) {
+    const [b] = await sql`
+      select b.*, r.driver_id, r.from_label, r.to_label, r.depart_at, r.price as ride_price, r.status as ride_status
+      from poputi.bookings b join poputi.rides r on r.id = b.ride_id
+      where b.id = ${bookingId}`;
+    if (!b) throw new AppError("not_found", 404);
+    // bigint из базы приходит строкой — сравниваем как числа.
+    if (Number(b.passenger_id) !== userId && Number(b.driver_id) !== userId) throw new AppError("forbidden", 403);
+    return b;
+  }
+
+  function publicUser(u: Any) {
+    return { id: Number(u.id), name: u.first_name };
+  }
+
+  async function driversAcceptedToday(driverId: number) {
+    const [r] = await sql`
+      select count(*)::int as n from poputi.bookings b join poputi.rides r on r.id = b.ride_id
+      where r.driver_id = ${driverId} and b.status in ('accepted', 'done')
+        and b.accepted_at >= (date_trunc('day', now() at time zone 'Europe/Kyiv') at time zone 'Europe/Kyiv')`;
+    return r.n as number;
+  }
+
+  // Принять запрос: место занимается атомарно, чтобы двое не получили одно место.
+  async function acceptBooking(b: Any, finalPrice: number) {
+    if ((await driversAcceptedToday(b.driver_id)) >= CFG.driverDailyLimit) throw new AppError("daily_limit");
+    await sql.begin(async (tx: Any) => {
+      const [seat] = await tx`
+        update poputi.rides set seats_left = seats_left - 1
+        where id = ${b.ride_id} and seats_left > 0 and status = 'open' returning seats_left`;
+      if (!seat) throw new AppError("no_seats");
+      const [ok] = await tx`
+        update poputi.bookings set status = 'accepted', price = ${finalPrice}, accepted_at = now()
+        where id = ${b.id} and status in ('pending', 'countered') returning id`;
+      if (!ok) throw new AppError("bad_state");
+    });
+  }
+
+  // ── действия мини-приложения ──
+
+  const actions: Record<string, (me: TgUser, p: Any) => Promise<Any>> = {
+    async "me.get"(tg) {
+      const lang = tg.language_code === "ru" ? "ru" : "uk";
+      await sql`
+        insert into poputi.users (id, first_name, username, lang)
+        values (${tg.id}, ${str(tg.first_name, 64)}, ${tg.username ?? null}, ${lang})
+        on conflict (id) do update set username = excluded.username, last_seen_at = now()`;
+      const u = await getUser(tg.id);
+      const [car] = await sql`select make_model, color, plate, seats from poputi.cars where user_id = ${tg.id}`;
+      const places = await sql`
+        select id, title, note, lat, lng, photo_id from poputi.places where user_id = ${tg.id} order by created_at`;
+      const trips = await sql`
+        select b.id, b.status, b.price, b.counter_price, b.drop_label, r.from_label, r.to_label, r.depart_at,
+               (r.driver_id = ${tg.id}) as as_driver,
+               exists (select 1 from poputi.reviews v where v.booking_id = b.id and v.author_id = ${tg.id}) as reviewed
+        from poputi.bookings b join poputi.rides r on r.id = b.ride_id
+        where (b.passenger_id = ${tg.id} or r.driver_id = ${tg.id})
+          and (b.status in ('pending', 'countered', 'accepted')
+               or (b.status = 'done' and b.finished_at > now() - interval '7 days'))
+        order by r.depart_at desc limit 20`;
+      const rides = await sql`
+        select r.id, r.from_label, r.to_label, r.depart_at, r.seats_left, r.price,
+               (select count(*)::int from poputi.bookings b where b.ride_id = r.id and b.status in ('pending', 'countered')) as waiting
+        from poputi.rides r
+        where r.driver_id = ${tg.id} and r.status = 'open' and r.depart_at > now() - interval '3 hours'
+        order by r.depart_at`;
+      return {
+        user: {
+          id: Number(u.id), firstName: u.first_name, lang: u.lang, role: u.role,
+          phoneVerified: !!u.phone_verified_at, phoneTail: u.phone ? String(u.phone).slice(-4) : null,
+          registered: !!u.registered_at, paused: u.paused, minDriverRating: Number(u.min_driver_rating),
+        },
+        car: car ?? null,
+        places: places.map((p: Any) => ({ ...p, lat: Number(p.lat), lng: Number(p.lng) })),
+        trips: trips.map((t: Any) => ({ ...t, needsReview: t.status === "done" && !t.reviewed })),
+        rides,
+        rating: await ratingOf(tg.id),
+        config: { fuelPrice: deps.fuelPrice, litersPerKm: CFG.litersPerKm, roadFactor: CFG.roadFactor, minPrice: CFG.minPrice, center: CFG.cityCenter },
+      };
+    },
+
+    async "me.save"(tg, p) {
+      const u = await getUser(tg.id);
+      assertActive(u);
+      if (!u.phone_verified_at) throw new AppError("phone_required");
+      if (!p.rulesAccepted && !u.rules_accepted_at) throw new AppError("rules_required");
+      const role = p.role === "driver" ? "driver" : "passenger";
+      const name = str(p.firstName, 40);
+      if (!name) throw new AppError("name_required");
+      const lang = p.lang === "ru" ? "ru" : "uk";
+      if (role === "driver" || p.car) {
+        const c = p.car || {};
+        const car = { mm: str(c.makeModel, 40), color: str(c.color, 30), plate: str(c.plate, 15).toUpperCase(), seats: Math.round(num(c.seats)) };
+        if (role === "driver" && (!car.mm || !car.color || !car.plate)) throw new AppError("car_required");
+        if (car.seats < 1 || car.seats > 6) throw new AppError("bad_seats");
+        if (car.mm) {
+          await sql`
+            insert into poputi.cars (user_id, make_model, color, plate, seats)
+            values (${tg.id}, ${car.mm}, ${car.color}, ${car.plate}, ${car.seats})
+            on conflict (user_id) do update set make_model = excluded.make_model, color = excluded.color,
+              plate = excluded.plate, seats = excluded.seats, updated_at = now()`;
+        }
+      }
+      const minDriver = p.minDriverRating != null ? Math.min(5, Math.max(0, num(p.minDriverRating))) : Number(u.min_driver_rating);
+      await sql`
+        update poputi.users set first_name = ${name}, role = ${role}, lang = ${lang}, min_driver_rating = ${minDriver},
+          rules_accepted_at = coalesce(rules_accepted_at, now()), registered_at = coalesce(registered_at, now())
+        where id = ${tg.id}`;
+      return { ok: true };
+    },
+
+    async "place.save"(tg, p) {
+      const u = await getUser(tg.id);
+      assertActive(u);
+      const at = pt(p);
+      const title = str(p.title, 40) || "Точка";
+      const noteText = str(p.note, 200);
+      let photoId: string | null = p.keepPhotoId ? uuid(p.keepPhotoId) : null;
+      if (p.photo) photoId = await savePhoto(tg.id, "place", p.photo);
+      if (p.id) {
+        const [r] = await sql`
+          update poputi.places set title = ${title}, note = ${noteText}, lat = ${at.lat}, lng = ${at.lng}, photo_id = ${photoId}
+          where id = ${uuid(p.id)} and user_id = ${tg.id} returning id`;
+        if (!r) throw new AppError("not_found", 404);
+        return { id: r.id, photoId };
+      }
+      const [{ n }] = await sql`select count(*)::int as n from poputi.places where user_id = ${tg.id}`;
+      if (n >= 10) throw new AppError("too_many_places");
+      const [r] = await sql`
+        insert into poputi.places (user_id, title, note, lat, lng, photo_id)
+        values (${tg.id}, ${title}, ${noteText}, ${at.lat}, ${at.lng}, ${photoId}) returning id`;
+      return { id: r.id, photoId };
+    },
+
+    async "place.delete"(tg, p) {
+      await sql`delete from poputi.places where id = ${uuid(p.id)} and user_id = ${tg.id}`;
+      return { ok: true };
+    },
+
+    async "photo.get"(tg, p) {
+      const id = uuid(p.id);
+      const [ph] = await sql`
+        select ph.mime, ph.data from poputi.photos ph
+        where ph.id = ${id} and (
+          ph.owner_id = ${tg.id}
+          or exists (select 1 from poputi.bookings b join poputi.rides r on r.id = b.ride_id
+                     where b.pickup_photo_id = ph.id and (b.passenger_id = ${tg.id} or r.driver_id = ${tg.id}))
+          or exists (select 1 from poputi.messages m join poputi.bookings b on b.id = m.booking_id
+                     join poputi.rides r on r.id = b.ride_id
+                     where m.photo_id = ph.id and (b.passenger_id = ${tg.id} or r.driver_id = ${tg.id})))`;
+      if (!ph) throw new AppError("not_found", 404);
+      return { dataUrl: toDataUrl(ph.mime, new Uint8Array(ph.data)) };
+    },
+
+    // Водитель публикует маршрут.
+    async "ride.create"(tg, p) {
+      const u = await getUser(tg.id);
+      assertRegistered(u);
+      const [car] = await sql`select seats from poputi.cars where user_id = ${tg.id}`;
+      if (!car) throw new AppError("car_required");
+      const a = pt(p.from), b = pt(p.to);
+      if (distM(a, b) < 500) throw new AppError("too_short");
+      const departAt = new Date(num(p.departAt));
+      const t = now().getTime();
+      if (departAt.getTime() < t - 10 * 60000 || departAt.getTime() > t + 24 * 3600000) throw new AppError("bad_time");
+      const seats = Math.round(num(p.seats));
+      if (seats < 1 || seats > car.seats) throw new AppError("bad_seats");
+      const cap = priceCap(routeKm(a, b), deps.fuelPrice);
+      const price = Math.round(num(p.price));
+      if (price < CFG.minPrice || price > cap) throw new AppError("price_over_cap");
+      const maxDetour = Math.min(30, Math.max(0, Math.round(num(p.maxDetourMin ?? 5))));
+      const minRating = p.minPassengerRating == null || p.minPassengerRating === "" ? null : Math.min(5, Math.max(0, num(p.minPassengerRating)));
+      const [{ n }] = await sql`
+        select count(*)::int as n from poputi.rides where driver_id = ${tg.id} and status = 'open' and depart_at > now()`;
+      if (n >= 3) throw new AppError("too_many_rides");
+      const [r] = await sql`
+        insert into poputi.rides (driver_id, from_lat, from_lng, from_label, to_lat, to_lng, to_label, depart_at,
+          seats_total, seats_left, price, max_detour_min, min_passenger_rating)
+        values (${tg.id}, ${a.lat}, ${a.lng}, ${str(p.from.label, 80) || "—"}, ${b.lat}, ${b.lng}, ${str(p.to.label, 80) || "—"},
+          ${departAt}, ${seats}, ${seats}, ${price}, ${maxDetour}, ${minRating})
+        returning id`;
+      return { id: r.id, cap };
+    },
+
+    // Маршрут водителя и запросы к нему.
+    async "ride.get"(tg, p) {
+      const [r] = await sql`select * from poputi.rides where id = ${uuid(p.id)} and driver_id = ${tg.id}`;
+      if (!r) throw new AppError("not_found", 404);
+      const rows = await sql`
+        select b.*, u.first_name from poputi.bookings b join poputi.users u on u.id = b.passenger_id
+        where b.ride_id = ${r.id} and b.status in ('pending', 'countered', 'accepted')
+        order by b.created_at`;
+      const bookings = [];
+      for (const b of rows) {
+        bookings.push({
+          id: b.id, status: b.status, price: b.price, counterPrice: b.counter_price, detourMin: b.detour_min,
+          pickupNote: b.pickup_note, hasPhoto: !!b.pickup_photo_id, dropLabel: b.drop_label, pickupEta: b.pickup_eta,
+          passenger: { ...publicUser({ id: b.passenger_id, first_name: b.first_name }), ...(await ratingOf(Number(b.passenger_id))) },
+        });
+      }
+      return {
+        ride: {
+          id: r.id, fromLabel: r.from_label, toLabel: r.to_label, departAt: r.depart_at, seatsLeft: r.seats_left,
+          seatsTotal: r.seats_total, price: r.price, status: r.status, minPassengerRating: r.min_passenger_rating,
+        },
+        bookings,
+        hiddenLowRating: 0,
+      };
+    },
+
+    async "ride.cancel"(tg, p) {
+      const [r] = await sql`
+        update poputi.rides set status = 'cancelled' where id = ${uuid(p.id)} and driver_id = ${tg.id} and status = 'open'
+        returning id`;
+      if (!r) throw new AppError("not_found", 404);
+      const affected = await sql`
+        update poputi.bookings set status = 'cancelled'
+        where ride_id = ${r.id} and status in ('pending', 'countered', 'accepted') returning passenger_id`;
+      for (const a of affected) await notify(Number(a.passenger_id), "ride_cancelled");
+      return { ok: true };
+    },
+
+    // Пассажир ищет машины, которым по пути.
+    async "search"(tg, p) {
+      const u = await getUser(tg.id);
+      assertRegistered(u);
+      const P = pt(p.pickup), D = pt(p.drop);
+      const at = new Date(num(p.at));
+      const rides = await sql`
+        select r.*, u.first_name, c.make_model, c.color
+        from poputi.rides r
+        join poputi.users u on u.id = r.driver_id and not u.paused
+        left join poputi.cars c on c.user_id = r.driver_id
+        where r.status = 'open' and r.seats_left > 0 and r.driver_id <> ${tg.id}
+          and r.depart_at between ${new Date(at.getTime() - 3 * 3600000)} and ${new Date(at.getTime() + 2 * 3600000)}
+          and r.depart_at > now() - interval '15 minutes'
+          and not exists (select 1 from poputi.blocks bl where (bl.user_id = ${tg.id} and bl.blocked_id = r.driver_id)
+                                                      or (bl.user_id = r.driver_id and bl.blocked_id = ${tg.id}))`;
+      const myRating = await ratingOf(tg.id);
+      const out = [];
+      for (const r of rides) {
+        const d = detour({ lat: Number(r.from_lat), lng: Number(r.from_lng) }, { lat: Number(r.to_lat), lng: Number(r.to_lng) }, P, D);
+        if (d.detourMin > r.max_detour_min) continue;
+        const pickupAt = new Date(new Date(r.depart_at).getTime() + d.toPickupMin * 60000);
+        const diffMin = (pickupAt.getTime() - at.getTime()) / 60000;
+        if (diffMin < -CFG.searchBeforeMin || diffMin > CFG.searchAfterMin) continue;
+        if (r.min_passenger_rating != null && !myRating.isNew && (myRating.rating ?? 0) < Number(r.min_passenger_rating)) continue;
+        const cap = priceCap(d.passengerKm + d.extraKm, deps.fuelPrice);
+        out.push({
+          rideId: r.id,
+          driver: { ...publicUser({ id: r.driver_id, first_name: r.first_name }), ...(await ratingOf(Number(r.driver_id))) },
+          car: r.make_model ? `${r.color} ${r.make_model}` : "",
+          departAt: r.depart_at,
+          pickupAt,
+          detourMin: d.detourMin,
+          seatsLeft: r.seats_left,
+          price: Math.min(r.price, cap),
+          cap,
+        });
+      }
+      out.sort((x, y) => Math.abs(new Date(x.pickupAt).getTime() - at.getTime()) - Math.abs(new Date(y.pickupAt).getTime() - at.getTime()));
+      return { results: out, cap: priceCap(routeKm(P, D), deps.fuelPrice) };
+    },
+
+    async "booking.create"(tg, p) {
+      const u = await getUser(tg.id);
+      assertRegistered(u);
+      const [r] = await sql`select * from poputi.rides where id = ${uuid(p.rideId)}`;
+      if (!r || r.status !== "open" || r.seats_left < 1) throw new AppError("ride_unavailable");
+      if (Number(r.driver_id) === tg.id) throw new AppError("own_ride");
+      if (await isBlocked(tg.id, Number(r.driver_id))) throw new AppError("ride_unavailable");
+      const [drv] = await sql`select paused from poputi.users where id = ${r.driver_id}`;
+      if (drv?.paused) throw new AppError("ride_unavailable");
+      const P = pt(p.pickup), D = pt(p.drop);
+      const d = detour({ lat: Number(r.from_lat), lng: Number(r.from_lng) }, { lat: Number(r.to_lat), lng: Number(r.to_lng) }, P, D);
+      if (d.detourMin > r.max_detour_min + 2) throw new AppError("not_on_route");
+      const myRating = await ratingOf(tg.id);
+      if (r.min_passenger_rating != null && !myRating.isNew && (myRating.rating ?? 0) < Number(r.min_passenger_rating)) {
+        throw new AppError("ride_unavailable");
+      }
+      const cap = priceCap(d.passengerKm + d.extraKm, deps.fuelPrice);
+      const price = Math.round(num(p.price));
+      if (price < CFG.minPrice || price > cap) throw new AppError("price_over_cap");
+      let photoId: string | null = null;
+      if (p.pickup.placeId) {
+        const [pl] = await sql`select photo_id from poputi.places where id = ${uuid(p.pickup.placeId)} and user_id = ${tg.id}`;
+        photoId = pl?.photo_id ?? null;
+      }
+      if (p.pickup.photo) photoId = await savePhoto(tg.id, "chat", p.pickup.photo);
+      const pickupEta = new Date(new Date(r.depart_at).getTime() + d.toPickupMin * 60000);
+      let b: Any;
+      try {
+        [b] = await sql`
+          insert into poputi.bookings (ride_id, passenger_id, pickup_lat, pickup_lng, pickup_note, pickup_photo_id,
+            drop_lat, drop_lng, drop_label, price, detour_min, pickup_eta)
+          values (${r.id}, ${tg.id}, ${P.lat}, ${P.lng}, ${str(p.pickup.note, 200)}, ${photoId},
+            ${D.lat}, ${D.lng}, ${str(p.drop.label, 80) || "—"}, ${price}, ${d.detourMin}, ${pickupEta})
+          returning id`;
+      } catch (e) {
+        if (String((e as Error).message).includes("bookings_one_active")) throw new AppError("already_requested");
+        throw e;
+      }
+      await notify(Number(r.driver_id), "booking_new", { name: u.first_name, price }, `/ride/${r.id}`);
+      return { id: b.id };
+    },
+
+    // Водитель отвечает: взять, отклонить или предложить свою цену.
+    async "booking.respond"(tg, p) {
+      const b = await bookingFor(tg.id, uuid(p.id));
+      if (Number(b.driver_id) !== tg.id) throw new AppError("forbidden", 403);
+      const [drv] = await sql`select first_name from poputi.users where id = ${tg.id}`;
+      const name = drv.first_name;
+      if (p.action === "accept") {
+        if (b.status !== "pending") throw new AppError("bad_state");
+        await acceptBooking(b, b.price);
+        await notify(Number(b.passenger_id), "booking_accepted", { name }, `/trip/${b.id}`);
+      } else if (p.action === "decline") {
+        if (!["pending", "countered"].includes(b.status)) throw new AppError("bad_state");
+        await sql`update poputi.bookings set status = 'declined' where id = ${b.id}`;
+        await notify(Number(b.passenger_id), "booking_declined", { name });
+      } else if (p.action === "counter") {
+        if (b.status !== "pending") throw new AppError("bad_state");
+        const segKm = routeKm({ lat: Number(b.pickup_lat), lng: Number(b.pickup_lng) }, { lat: Number(b.drop_lat), lng: Number(b.drop_lng) });
+        const cap = priceCap(segKm + (b.detour_min * CFG.speedMPerMin) / 1000, deps.fuelPrice);
+        const price = Math.round(num(p.price));
+        if (price < CFG.minPrice || price > cap) throw new AppError("price_over_cap");
+        await sql`update poputi.bookings set status = 'countered', counter_price = ${price} where id = ${b.id}`;
+        await notify(Number(b.passenger_id), "booking_countered", { name, price }, `/trip/${b.id}`);
+      } else throw new AppError("bad_request");
+      return { ok: true };
+    },
+
+    // Пассажир отвечает на встречную цену водителя.
+    async "booking.answer"(tg, p) {
+      const b = await bookingFor(tg.id, uuid(p.id));
+      if (Number(b.passenger_id) !== tg.id || b.status !== "countered") throw new AppError("bad_state");
+      const [me] = await sql`select first_name from poputi.users where id = ${tg.id}`;
+      if (p.accept) {
+        await acceptBooking(b, b.counter_price);
+        await notify(Number(b.driver_id), "counter_accepted", { name: me.first_name }, `/trip/${b.id}`);
+      } else {
+        await sql`update poputi.bookings set status = 'declined' where id = ${b.id}`;
+        await notify(Number(b.driver_id), "counter_declined", { name: me.first_name });
+      }
+      return { ok: true };
+    },
+
+    async "booking.cancel"(tg, p) {
+      const b = await bookingFor(tg.id, uuid(p.id));
+      if (!["pending", "countered", "accepted"].includes(b.status)) throw new AppError("bad_state");
+      await sql.begin(async (tx: Any) => {
+        await tx`update poputi.bookings set status = 'cancelled' where id = ${b.id}`;
+        if (b.status === "accepted") await tx`update poputi.rides set seats_left = seats_left + 1 where id = ${b.ride_id}`;
+      });
+      const other = Number(b.driver_id) === tg.id ? Number(b.passenger_id) : Number(b.driver_id);
+      const [me] = await sql`select first_name from poputi.users where id = ${tg.id}`;
+      await notify(other, "booking_cancelled", { name: me.first_name });
+      return { ok: true };
+    },
+
+    async "booking.finish"(tg, p) {
+      const b = await bookingFor(tg.id, uuid(p.id));
+      if (b.status === "done") return { ok: true };
+      if (b.status !== "accepted") throw new AppError("bad_state");
+      await sql`update poputi.bookings set status = 'done', finished_at = now() where id = ${b.id}`;
+      return { ok: true };
+    },
+
+    // Экран поездки: детали, собеседник и новые сообщения.
+    async "booking.get"(tg, p) {
+      const b = await bookingFor(tg.id, uuid(p.id));
+      const iAmDriver = Number(b.driver_id) === tg.id;
+      const otherId = iAmDriver ? Number(b.passenger_id) : Number(b.driver_id);
+      const [o] = await sql`select first_name, phone from poputi.users where id = ${otherId}`;
+      const [car] = await sql`select make_model, color, plate from poputi.cars where user_id = ${b.driver_id}`;
+      const accepted = b.status === "accepted" || b.status === "done";
+      const after = Number(p.after || 0);
+      const msgs = await sql`
+        select id, sender_id, client_id, kind, text, lat, lng, accuracy, taken_at, suspicious, photo_id, created_at
+        from poputi.messages where booking_id = ${b.id} and id > ${after} order by id limit 200`;
+      const [rev] = await sql`select 1 from poputi.reviews where booking_id = ${b.id} and author_id = ${tg.id}`;
+      return {
+        booking: {
+          id: b.id, status: b.status, price: b.price, counterPrice: b.counter_price, iAmDriver,
+          fromLabel: b.from_label, toLabel: b.to_label, dropLabel: b.drop_label, departAt: b.depart_at, pickupEta: b.pickup_eta,
+          pickup: { lat: Number(b.pickup_lat), lng: Number(b.pickup_lng), note: b.pickup_note, photoId: b.pickup_photo_id },
+          reviewed: !!rev,
+        },
+        other: {
+          id: otherId, name: o.first_name,
+          phone: accepted ? o.phone : null, // номер открывается только после согласия — для звонка без интернета
+          ...(await ratingOf(otherId)),
+        },
+        car: car ? { makeModel: car.make_model, color: car.color, plate: accepted ? car.plate : null } : null,
+        messages: msgs.map((m: Any) => ({
+          id: Number(m.id), mine: Number(m.sender_id) === tg.id, clientId: m.client_id, kind: m.kind, text: m.text,
+          lat: m.lat, lng: m.lng, accuracy: m.accuracy, takenAt: m.taken_at, suspicious: m.suspicious,
+          photoId: m.photo_id, createdAt: m.created_at,
+        })),
+      };
+    },
+
+    // Сообщение в чат. Повтор с тем же clientId не создаёт дубль (офлайн-очередь).
+    async "msg.send"(tg, p) {
+      const b = await bookingFor(tg.id, uuid(p.bookingId));
+      if (!["pending", "countered", "accepted"].includes(b.status)) throw new AppError("bad_state");
+      const clientId = uuid(p.clientId);
+      const [dup] = await sql`select id from poputi.messages where client_id = ${clientId}`;
+      if (dup) return { id: Number(dup.id), duplicate: true };
+      const kind = ["text", "geo", "photo", "arrived"].includes(p.kind) ? p.kind : "text";
+      let lat = null, lng = null, accuracy = null, takenAt = null, suspicious = false, photoId = null;
+      const text = str(p.text);
+      if (kind === "text" && !text) throw new AppError("empty");
+      if (kind === "geo") {
+        lat = num(p.lat); lng = num(p.lng);
+        accuracy = p.accuracy != null ? num(p.accuracy) : null;
+        takenAt = p.takenAt ? new Date(num(p.takenAt)) : now();
+        // Подмена GPS во время тревоги обычно уводит точку далеко от города или даёт огромную погрешность.
+        suspicious = !inCity({ lat, lng }) || (accuracy != null && accuracy > 150) || !!p.suspicious;
+      }
+      if (kind === "photo") photoId = await savePhoto(tg.id, "chat", p.photo);
+      const [m] = await sql`
+        insert into poputi.messages (booking_id, sender_id, client_id, kind, text, lat, lng, accuracy, taken_at, suspicious, photo_id)
+        values (${b.id}, ${tg.id}, ${clientId}, ${kind}, ${text || null}, ${lat}, ${lng}, ${accuracy}, ${takenAt}, ${suspicious}, ${photoId})
+        on conflict (client_id) do nothing returning id`;
+      if (!m) return { duplicate: true };
+      // Уведомляем собеседника, но не чаще раза в 2 минуты (кроме «Я на месте»).
+      const iAmDriver = Number(b.driver_id) === tg.id;
+      const other = iAmDriver ? Number(b.passenger_id) : Number(b.driver_id);
+      const lastAt = iAmDriver ? b.passenger_notified_at : b.driver_notified_at;
+      const last = lastAt ? new Date(lastAt).getTime() : 0;
+      if (kind === "arrived" || now().getTime() - last > 120000) {
+        if (iAmDriver) await sql`update poputi.bookings set passenger_notified_at = now() where id = ${b.id}`;
+        else await sql`update poputi.bookings set driver_notified_at = now() where id = ${b.id}`;
+        const [me] = await sql`select first_name from poputi.users where id = ${tg.id}`;
+        await notify(other, kind === "arrived" ? "arrived" : "msg_new", { name: me.first_name }, `/trip/${b.id}`);
+      }
+      return { id: Number(m.id) };
+    },
+
+    async "review.create"(tg, p) {
+      const b = await bookingFor(tg.id, uuid(p.bookingId));
+      if (b.status !== "done") throw new AppError("bad_state");
+      const target = Number(b.driver_id) === tg.id ? Number(b.passenger_id) : Number(b.driver_id);
+      const stars = Math.round(num(p.stars));
+      if (stars < 1 || stars > 5) throw new AppError("bad_request");
+      const tags = (Array.isArray(p.tags) ? p.tags : []).filter((t: string) => ALL_TAGS.has(t)).slice(0, 6);
+      try {
+        await sql`
+          insert into poputi.reviews (booking_id, author_id, target_id, stars, tags, text)
+          values (${b.id}, ${tg.id}, ${target}, ${stars}, ${tags}, ${str(p.text)})`;
+      } catch (e) {
+        if (String((e as Error).message).includes("reviews_booking_id_author_id_key")) throw new AppError("already_reviewed");
+        throw e;
+      }
+      if (p.block) await sql`insert into poputi.blocks (user_id, blocked_id) values (${tg.id}, ${target}) on conflict do nothing`;
+      return { ok: true };
+    },
+
+    async "complaint.create"(tg, p) {
+      const b = await bookingFor(tg.id, uuid(p.bookingId));
+      const target = Number(b.driver_id) === tg.id ? Number(b.passenger_id) : Number(b.driver_id);
+      await sql`
+        insert into poputi.complaints (author_id, target_id, booking_id, text)
+        values (${tg.id}, ${target}, ${b.id}, ${str(p.text, 1000)})`;
+      await sql`insert into poputi.blocks (user_id, blocked_id) values (${tg.id}, ${target}) on conflict do nothing`;
+      const [{ n }] = await sql`
+        select count(distinct author_id)::int as n from poputi.complaints
+        where target_id = ${target} and created_at > now() - interval '30 days'`;
+      if (n >= CFG.complaintsToPause) {
+        await sql`update poputi.users set paused = true where id = ${target}`;
+        await notify(target, "paused");
+      }
+      return { ok: true };
+    },
+
+    async "user.block"(tg, p) {
+      const target = Math.round(num(p.userId));
+      if (target === tg.id) throw new AppError("bad_request");
+      await sql`insert into poputi.blocks (user_id, blocked_id) values (${tg.id}, ${target}) on conflict do nothing`;
+      return { ok: true };
+    },
+  };
+
+  // ── вебхук бота ──
+
+  async function onBotUpdate(update: Any) {
+    const msg = update?.message;
+    if (!msg?.from) return;
+    const from = msg.from;
+    const lang = from.language_code === "ru" ? "ru" : "uk";
+    await sql`
+      insert into poputi.users (id, first_name, username, lang)
+      values (${from.id}, ${str(from.first_name, 64)}, ${from.username ?? null}, ${lang})
+      on conflict (id) do update set username = excluded.username, last_seen_at = now()`;
+    const [u] = await sql`select lang from poputi.users where id = ${from.id}`;
+    if (msg.contact) {
+      // Номер засчитывается, только если человек отправил СВОЙ контакт.
+      if (msg.contact.user_id === from.id) {
+        const phone = String(msg.contact.phone_number || "").replace(/[^\d+]/g, "");
+        await sql`update poputi.users set phone = ${phone}, phone_verified_at = now() where id = ${from.id}`;
+        await send(from.id, note(u.lang, "phone_ok"), deps.appUrl || undefined, note(u.lang, "open"));
+      } else {
+        await send(from.id, note(u.lang, "phone_not_yours"));
+      }
+      return;
+    }
+    await send(from.id, note(u.lang, "start"), deps.appUrl || undefined, note(u.lang, "open"));
+  }
+
+  async function cleanup() {
+    // Фото из чатов храним 7 дней.
+    await sql`delete from poputi.photos where kind = 'chat' and created_at < now() - interval '7 days'
+              and id not in (select pickup_photo_id from poputi.bookings where pickup_photo_id is not null and status in ('pending','countered','accepted'))`;
+    await sql`update poputi.rides set status = 'done' where status = 'open' and depart_at < now() - interval '6 hours'`;
+  }
+
+  // ── HTTP ──
+
+  const cors = {
+    "access-control-allow-origin": "*",
+    "access-control-allow-headers": "content-type",
+    "access-control-allow-methods": "POST, GET, OPTIONS",
+  };
+  const json = (data: unknown, status = 200) =>
+    new Response(JSON.stringify(data), { status, headers: { ...cors, "content-type": "application/json" } });
+
+  return async function handle(req: Request): Promise<Response> {
+    const path = new URL(req.url).pathname.replace(/\/+$/, "");
+    if (req.method === "OPTIONS") return new Response(null, { headers: cors });
+    try {
+      if (path.endsWith("/health")) {
+        await sql`select 1`;
+        await cleanup();
+        return json({ ok: true });
+      }
+      if (path.endsWith("/bot") && req.method === "POST") {
+        if (!deps.webhookSecret || req.headers.get("x-telegram-bot-api-secret-token") !== deps.webhookSecret) {
+          return json({ ok: false }, 401);
+        }
+        await onBotUpdate(await req.json());
+        return json({ ok: true });
+      }
+      if (path.endsWith("/api") && req.method === "POST") {
+        const body = await req.json();
+        const tg = await checkInitData(String(body.initData || ""), deps.botToken, Math.floor(now().getTime() / 1000));
+        const fn = actions[String(body.action)];
+        if (!fn) throw new AppError("unknown_action");
+        const data = await fn(tg, body.params || {});
+        return json({ ok: true, data });
+      }
+      return json({ ok: false, error: "not_found" }, 404);
+    } catch (e) {
+      if (e instanceof AppError) return json({ ok: false, error: e.code }, e.status);
+      console.error(e);
+      return json({ ok: false, error: "server" }, 500);
+    }
+  };
+}
+
+// ───────────────────────── запуск в Supabase ─────────────────────────
+
+if (!Deno.env.get("POPUTI_TEST")) {
+  const sql = postgres(Deno.env.get("SUPABASE_DB_URL")!, { prepare: false, max: 3 });
+  Deno.serve(createApp({
+    sql,
+    botToken: Deno.env.get("BOT_TOKEN") ?? "",
+    webhookSecret: Deno.env.get("WEBHOOK_SECRET") ?? "",
+    appUrl: Deno.env.get("APP_URL") ?? "",
+    fuelPrice: Number(Deno.env.get("FUEL_PRICE_UAH") ?? "0") || 60,
+  }));
+}

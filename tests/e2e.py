@@ -1,0 +1,160 @@
+# Сквозная проверка в браузере: водитель и пассажир проходят всю поездку.
+# Нужен запущенный tests/dev_server.ts на :8787.
+import re, sys, time
+from playwright.sync_api import sync_playwright, expect
+
+BASE = "http://localhost:8787/"
+A = dict(latitude=48.4300, longitude=34.9850)
+B = dict(latitude=48.4647, longitude=35.0462)
+P = dict(latitude=48.4335, longitude=34.9905)
+D = dict(latitude=48.4620, longitude=35.0400)
+SHOTS = "/tmp/shots/"
+errors = []
+
+def ctx(browser, who, geo):
+    c = browser.new_context(viewport={"width": 390, "height": 844}, device_scale_factor=2,
+                            geolocation=geo, permissions=["geolocation"], locale="ru-RU")
+    # Внешние скрипты (Telegram, карта) в песочнице недоступны — отрезаем сразу, проверяем запасной путь.
+    c.route(re.compile(r"https://(telegram\.org|unpkg\.com|tiles\.openfreemap\.org)/.*"), lambda r: r.abort())
+    p = c.new_page()
+    p.on("pageerror", lambda e: errors.append(f"{who}: {e}"))
+    p.on("console", lambda m: m.type == "error" and "ERR_FAILED" not in m.text and errors.append(f"{who} console: {m.text}"))
+    # Подтверждение про подозрительный GPS отклоняем (берём новую точку), остальные — принимаем.
+    p.on("dialog", lambda d: d.dismiss() if "GPS" in d.message else d.accept())
+    p.goto(BASE + "?as=" + who)
+    return c, p
+
+def shot(p, name):
+    p.screenshot(path=SHOTS + name + ".png")
+
+with sync_playwright() as pw:
+    br = pw.chromium.launch()
+    dc, drv = ctx(br, "1001", A)
+    pc, pas = ctx(br, "2002", P)
+
+    # ── водитель: регистрация ──
+    expect(drv.get_by_text("По пути", exact=True)).to_be_visible()
+    shot(drv, "01_welcome")
+    drv.get_by_role("link", name="Начать").click()
+    expect(drv.get_by_text("Номер подтверждён через Telegram")).to_be_visible()
+    drv.get_by_role("button", name="Водитель").click()
+    drv.get_by_label("Марка и модель").fill("Skoda Octavia")
+    drv.get_by_label("Цвет").fill("серая")
+    drv.get_by_label("Госномер").fill("AE 1234 XX")
+    drv.get_by_label("Принимаю правила").check()
+    shot(drv, "02_register_driver")
+    drv.get_by_role("button", name="Готово").click()
+
+    # ── водитель: маршрут ──
+    expect(drv.get_by_role("heading", name="Куда вы едете?")).to_be_visible()
+    drv.get_by_role("button", name="Гео сейчас").nth(0).click()
+    expect(drv.get_by_text("Точка на карте").first).to_be_visible()
+    drv.get_by_placeholder("Название (напр. Работа)").nth(0).fill("ж/м Победа")
+    dc.set_geolocation(B)
+    drv.get_by_role("button", name="Гео сейчас").nth(1).click()
+    expect(drv.get_by_placeholder("Название (напр. Работа)").nth(1)).to_be_visible()
+    drv.get_by_placeholder("Название (напр. Работа)").nth(1).fill("Центр")
+    # Карта в песочнице недоступна — проверяем, что приложение честно об этом говорит.
+    drv.get_by_role("button", name="На карте").nth(0).click()
+    expect(drv.get_by_text("Карта сейчас недоступна")).to_be_visible(timeout=20000)
+    drv.get_by_role("button", name="Отменить").click()
+    drv.get_by_role("button", name="Уменьшить цену").click()
+    shot(drv, "03_driver_route")
+    drv.get_by_role("button", name="Опубликовать маршрут").click()
+    expect(drv.get_by_role("heading", name="Запросы по пути")).to_be_visible()
+    expect(drv.get_by_text("Пока запросов нет")).to_be_visible()
+
+    # ── пассажир: регистрация и сохранённая точка «Дом» с фото ──
+    pas.get_by_role("link", name="Начать").click()
+    pas.get_by_label("Принимаю правила").check()
+    pas.get_by_role("button", name="Готово").click()
+    expect(pas.get_by_role("heading", name="Куда едем?")).to_be_visible()
+    pas.get_by_role("link", name="← Назад").click()
+    pas.get_by_role("link", name="Мои точки").click()
+    pas.get_by_role("link", name="Добавить точку").click()
+    pas.get_by_role("button", name="Гео сейчас").click()
+    pas.get_by_placeholder("Название (напр. Работа)").fill("Дом")
+    pas.get_by_label("Как вас найти").fill("Вход в супермаркет, синий навес, рядом остановка")
+    with pas.expect_file_chooser() as fc:
+        pas.get_by_role("button", name="Добавить фото места").click()
+    fc.value.set_files("/tmp/place.jpg")
+    expect(pas.get_by_role("button", name="Сменить фото")).to_be_visible()
+    shot(pas, "04_place_edit")
+    pas.get_by_role("button", name="Сохранить").click()
+    expect(pas.get_by_role("heading", name="Мои точки")).to_be_visible()
+    expect(pas.locator(".card").get_by_text("Вход в супермаркет, синий навес, рядом остановка")).to_be_visible()
+    expect(pas.locator(".card img")).to_be_visible()
+    shot(pas, "05_places")
+
+    # ── пассажир: заявка ──
+    pas.get_by_role("link", name="← Назад").click()
+    pas.get_by_role("link", name=re.compile("Мне нужно доехать")).click()
+    pas.get_by_role("button", name="Мои точки").nth(0).click()
+    pas.locator(".sheet").get_by_role("button", name=re.compile("^Дом")).click()
+    pc.set_geolocation(D)
+    pas.get_by_role("button", name="Гео сейчас").nth(1).click()
+    pas.get_by_placeholder("Название (напр. Работа)").fill("пр. Яворницкого")
+    pas.wait_for_timeout(500)
+    shot(pas, "06_request")
+    pas.get_by_role("button", name="Найти машину").click()
+    expect(pas.get_by_text("Олег")).to_be_visible()
+    expect(pas.get_by_text("новичок")).to_be_visible()
+    shot(pas, "07_matches")
+    pas.locator(".card").first.get_by_role("button").first.click()
+
+    # ── поездка: ожидание → водитель берёт ──
+    expect(pas.get_by_text("Ждём ответа водителя")).to_be_visible()
+    expect(drv.get_by_text("Марина")).to_be_visible(timeout=10000)
+    shot(drv, "08_driver_requests")
+    drv.get_by_role("button", name="Взять").click()
+    expect(drv.get_by_role("link", name="Открыть чат")).to_be_visible()
+    expect(pas.get_by_role("link", name="Позвонить")).to_be_visible(timeout=10000)
+    expect(pas.get_by_text("AE 1234 XX")).to_be_visible()
+
+    # ── чат и офлайн-очередь ──
+    pas.get_by_label("Сообщение").fill("Стою под синим навесом")
+    pas.get_by_role("button", name="Отправить").click()
+    expect(pas.locator(".msg").get_by_text("Стою под синим навесом")).to_be_visible()
+    pas.wait_for_timeout(1500)
+    expect(pas.locator(".msg").get_by_text("Стою под синим навесом")).to_be_visible()  # не пропадает после отправки
+    pas.get_by_role("button", name="Геопозиция").click()
+    expect(pas.locator(".msg").get_by_text("Геопозиция")).to_be_visible(timeout=15000)
+    pc.set_offline(True)
+    pas.get_by_role("button", name="Я на месте").click()
+    expect(pas.get_by_text("ждёт сети")).to_be_visible()
+    shot(pas, "09_chat_offline")
+    pc.set_offline(False)
+    expect(pas.get_by_text("ждёт сети")).to_have_count(0, timeout=15000)
+
+    drv.get_by_role("link", name="Открыть чат").click()
+    expect(drv.locator(".msg").get_by_text("Стою под синим навесом")).to_be_visible(timeout=10000)
+    expect(drv.locator(".msg").get_by_text("Я на месте")).to_be_visible()
+    expect(drv.locator("#head img.photo")).to_be_visible(timeout=10000)  # фото места посадки
+    drv.get_by_label("Сообщение").fill("Вижу навес, буду через 5 минут")
+    drv.keyboard.press("Enter")
+    expect(pas.locator(".msg").get_by_text("Вижу навес")).to_be_visible(timeout=10000)
+    shot(drv, "10_chat_driver")
+    shot(pas, "11_chat_passenger")
+
+    # ── завершение и отзывы с обеих сторон ──
+    pas.get_by_role("button", name="Поездка окончена").click()
+    expect(pas.get_by_role("heading", name="Как прошла поездка?")).to_be_visible()
+    pas.get_by_role("button", name="Аккуратно водит").click()
+    pas.get_by_role("button", name="Оценка 4 из 5").click()
+    shot(pas, "12_rate")
+    pas.get_by_role("button", name="Отправить", exact=True).click()
+    expect(pas.get_by_role("link", name=re.compile("Мне нужно доехать"))).to_be_visible()
+
+    drv.goto(BASE + "?as=1001#/")
+    drv.get_by_role("link", name=re.compile("Оцените поездку")).click()
+    drv.get_by_role("button", name="Легко найти").click()
+    drv.get_by_role("button", name="Отправить", exact=True).click()
+    expect(drv.get_by_role("link", name=re.compile("Я еду на машине"))).to_be_visible()
+    drv.reload()
+    expect(drv.get_by_text("★ 4,0")).to_be_visible(timeout=10000)  # отзыв открылся: оценили оба
+    shot(drv, "13_home_driver")
+
+    br.close()
+
+print("JS errors:", errors or "none")
+print("E2E OK")
