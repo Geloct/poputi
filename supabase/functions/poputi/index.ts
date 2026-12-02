@@ -132,6 +132,10 @@ export async function checkInitData(initData: string, botToken: string, nowSec: 
 
 // ───────────────────────── общее ─────────────────────────
 
+export async function digest(v: string): Promise<string> {
+  return toHex(await crypto.subtle.digest("SHA-256", enc.encode(v))).slice(0, 12);
+}
+
 export class AppError extends Error {
   constructor(public code: string, public status = 400) {
     super(code);
@@ -844,7 +848,14 @@ export function createApp(deps: Deps) {
         return json({ ok: true });
       }
       if (path.endsWith("/bot") && req.method === "POST") {
-        if (!deps.webhookSecret || req.headers.get("x-telegram-bot-api-secret-token") !== deps.webhookSecret) {
+        const got = (req.headers.get("x-telegram-bot-api-secret-token") || "").trim();
+        if (!deps.webhookSecret || got !== deps.webhookSecret) {
+          // В журнал — только длина и начало отпечатка SHA-256, сам секрет не пишем.
+          // Отпечаток можно сравнить со столбцом DIGEST в Supabase → Edge Functions → Secrets.
+          console.warn("webhook secret mismatch", JSON.stringify({
+            expectedSet: !!deps.webhookSecret, expectedLength: deps.webhookSecret.length, expectedDigest: await digest(deps.webhookSecret),
+            receivedLength: got.length, receivedDigest: await digest(got),
+          }));
           return json({ ok: false }, 401);
         }
         await onBotUpdate(await req.json());
@@ -870,12 +881,17 @@ export function createApp(deps: Deps) {
 // ───────────────────────── запуск в Supabase ─────────────────────────
 
 if (!Deno.env.get("POPUTI_TEST")) {
-  const sql = postgres(Deno.env.get("SUPABASE_DB_URL")!, { prepare: false, max: 3 });
+  // trim(): при вставке в панель Supabase легко захватить невидимый пробел или перевод строки.
+  const env = (k: string) => (Deno.env.get(k) ?? "").trim();
+  const sql = postgres(env("SUPABASE_DB_URL"), { prepare: false, max: 3 });
+  console.log("secrets set:", JSON.stringify({
+    BOT_TOKEN: !!env("BOT_TOKEN"), WEBHOOK_SECRET: !!env("WEBHOOK_SECRET"), APP_URL: !!env("APP_URL"), FUEL_PRICE_UAH: env("FUEL_PRICE_UAH") || "(нет, взято 60)",
+  }));
   Deno.serve(createApp({
     sql,
-    botToken: Deno.env.get("BOT_TOKEN") ?? "",
-    webhookSecret: Deno.env.get("WEBHOOK_SECRET") ?? "",
-    appUrl: Deno.env.get("APP_URL") ?? "",
-    fuelPrice: Number(Deno.env.get("FUEL_PRICE_UAH") ?? "0") || 60,
+    botToken: env("BOT_TOKEN"),
+    webhookSecret: env("WEBHOOK_SECRET"),
+    appUrl: env("APP_URL"),
+    fuelPrice: Number(env("FUEL_PRICE_UAH").replace(",", ".")) || 60,
   }));
 }
