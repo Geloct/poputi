@@ -13,7 +13,8 @@
 // Та же загрузка карты, что и в приложении, но с подробным журналом на экране.
 const L = (m) => { document.getElementById('log').textContent += '\n' + m; };
 const MAPLIBRE = 'https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl';
-L('WebGL: ' + (!!document.createElement('canvas').getContext('webgl') ? 'есть' : 'НЕТ'));
+L('WebGL: ' + (!!document.createElement('canvas').getContext('webgl') ? 'есть' : 'НЕТ') + ', WebGL2: ' + (!!document.createElement('canvas').getContext('webgl2') ? 'есть' : 'НЕТ'));
+L('Браузер: ' + navigator.userAgent);
 const css = document.createElement('link'); css.rel = 'stylesheet'; css.href = MAPLIBRE + '.css'; document.head.appendChild(css);
 const s = document.createElement('script'); s.src = MAPLIBRE + '.js';
 s.onerror = () => L('Ошибка: библиотека карты не загрузилась (unpkg.com)');

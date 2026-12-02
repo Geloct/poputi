@@ -256,16 +256,22 @@
   let mapLibPromise = null;
   function loadMapLib() {
     if (window.maplibregl) return Promise.resolve();
+    if (!document.createElement('canvas').getContext('webgl2')) return Promise.reject(new Error('webgl'));
     if (mapLibPromise) return mapLibPromise;
     mapLibPromise = new Promise((resolve, reject) => {
-      const css = document.createElement('link');
-      css.rel = 'stylesheet'; css.href = MAPLIBRE + '.css';
-      document.head.appendChild(css);
+      // При неудаче забываем попытку, чтобы следующее нажатие «На карте» пробовало снова.
+      const fail = (why) => { clearTimeout(tm); s.remove(); mapLibPromise = null; reject(new Error(why)); };
+      if (!document.querySelector('link[data-ml]')) {
+        const css = document.createElement('link');
+        css.rel = 'stylesheet'; css.href = MAPLIBRE + '.css'; css.setAttribute('data-ml', '1');
+        document.head.appendChild(css);
+      }
       const s = document.createElement('script');
-      s.src = MAPLIBRE + '.js'; s.onload = resolve;
-      s.onerror = () => { mapLibPromise = null; reject(new Error('map')); };
+      s.src = MAPLIBRE + '.js';
+      s.onload = () => { clearTimeout(tm); if (window.maplibregl) resolve(); else fail('lib'); };
+      s.onerror = () => fail('net');
+      const tm = setTimeout(() => fail('timeout'), 30000);
       document.head.appendChild(s);
-      setTimeout(() => reject(new Error('map')), 15000);
     });
     return mapLibPromise;
   }
@@ -295,12 +301,32 @@
         if (b.dataset.m === 'ok' && map) { const c = map.getCenter(); sh.close(); resolve({ lat: c.lat, lng: c.lng }); }
         if (b.dataset.m === 'cancel') { sh.close(); resolve(null); }
       });
-      loadMapLib().then(() => {
-        map = new window.maplibregl.Map({ container: 'map', style: MAP_STYLE, center: [center.lng, center.lat], zoom: hasPt(opts.center) ? 16 : 12 });
-        if (opts.readOnly) new window.maplibregl.Marker({ color: '#1E5FA8' }).setLngLat([center.lng, center.lat]).addTo(map);
-      }).catch(() => {
-        sh.el.querySelector('.mapbox').innerHTML = '<div class="warn" style="margin:16px">' + esc(t('map_failed')) + '</div>';
+      const box = sh.el.querySelector('.mapbox');
+      const showFail = (why) => {
+        if (!sh.el.isConnected) return;
+        box.innerHTML = '<div class="warn" style="margin:16px">' + esc(t('map_failed')) + '<br><span class="small">' + esc(t('map_code', { code: why })) + '</span></div>' +
+          '<button class="btn line" style="margin:0 16px" data-m="retry">' + esc(t('retry')) + '</button>';
+      };
+      const start = () => {
+        box.insertAdjacentHTML('beforeend', '<p class="small center" id="maploading" style="position:absolute;left:0;right:0;top:45%;z-index:1">' + esc(t('map_loading')) + '</p>');
+        loadMapLib().then(() => {
+          try {
+            map = new window.maplibregl.Map({ container: 'map', style: MAP_STYLE, center: [center.lng, center.lat], zoom: hasPt(opts.center) ? 16 : 12, attributionControl: { compact: true } });
+          } catch (e) { return showFail('init'); }
+          let loaded = false;
+          map.on('load', () => { loaded = true; const l = sh.el.querySelector('#maploading'); if (l) l.remove(); });
+          // Улицы (стиль и плитки) грузятся отдельно; если за 20 секунд не пришли — говорим об этом, а не показываем серый экран.
+          map.on('error', () => { if (!loaded) setTimeout(() => { if (!loaded) showFail('tiles'); }, 3000); });
+          setTimeout(() => { if (!loaded) showFail('slow'); }, 20000);
+          if (opts.readOnly) new window.maplibregl.Marker({ color: '#1E5FA8' }).setLngLat([center.lng, center.lat]).addTo(map);
+        }).catch((e) => showFail(e.message));
+      };
+      sh.el.addEventListener('click', (e) => {
+        const b = e.target.closest('[data-m="retry"]'); if (!b) return;
+        box.innerHTML = '<div id="map"></div>' + (opts.readOnly ? '' : '<svg class="cross" viewBox="0 0 36 36" aria-hidden="true"><path d="M18 34s-11-11-11-19a11 11 0 0 1 22 0c0 8-11 19-11 19z" fill="var(--accent)"/><circle cx="18" cy="15" r="4" fill="#fff"/></svg>');
+        start();
       });
+      start();
     });
   }
 
