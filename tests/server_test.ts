@@ -19,7 +19,7 @@ const DB_URL = Deno.env.get("DB_URL") ?? "postgres://postgres:test@localhost:543
 
 const sql = postgres(DB_URL, { onnotice: () => {} });
 await sql.unsafe("drop schema if exists poputi cascade");
-for (const m of ["001_init.sql", "002_stage_a.sql", "004_routes.sql"]) {
+for (const m of ["001_init.sql", "002_stage_a.sql", "004_routes.sql", "005_admin.sql"]) {
   await sql.unsafe(await Deno.readTextFile(new URL("../supabase/migrations/" + m, import.meta.url)));
 }
 
@@ -61,7 +61,7 @@ async function bot(update: unknown, secret = SECRET) {
   }));
 }
 const contact = (from: number, owner: number, phone: string) =>
-  ({ message: { from: { id: from, first_name: "X" }, contact: { user_id: owner, phone_number: phone } } });
+  ({ message: { from: { id: from, first_name: "X" }, chat: { id: from, type: "private" }, contact: { user_id: owner, phone_number: phone } } });
 
 // Точки в Днепре: водитель едет с правого берега в центр, пассажир — почти по пути.
 const A = { lat: 48.4300, lng: 34.9850, label: "ж/м Победа" };
@@ -142,13 +142,14 @@ Deno.test("полный сценарий поездки", async () => {
   assertEquals(before.other.phone, null);
   assertEquals(before.car.plate, null);
 
-  // Водитель видит запрос и фото точки посадки; чужой — нет.
+  // Водитель видит запрос, но описание и фото места — только после согласия; чужой — никогда.
   const rideView = await ok(DRIVER, "ride.get", { id: ride.id });
   assertEquals(rideView.bookings.length, 1);
-  assert(rideView.bookings[0].hasPhoto);
-  const drvBooking = await ok(DRIVER, "booking.get", { id: bk.id });
-  assert((await ok(DRIVER, "photo.get", { id: drvBooking.booking.pickup.photoId })).dataUrl.startsWith("data:image/jpeg"));
-  assertEquals(await err(STRANGER, "photo.get", { id: drvBooking.booking.pickup.photoId }), "not_found");
+  assertEquals(rideView.bookings[0].hasPhoto, false);
+  assertEquals(rideView.bookings[0].pickupNote, "");
+  const [{ pickup_photo_id: photoId }] = await sql`select pickup_photo_id from poputi.bookings where id = ${bk.id}`;
+  assertEquals(await err(DRIVER, "photo.get", { id: photoId }), "not_found");
+  assertEquals(await err(STRANGER, "photo.get", { id: photoId }), "not_found");
   assertEquals(await err(STRANGER, "booking.get", { id: bk.id }), "forbidden");
 
   // Торг: водитель предлагает 30, пассажир соглашается.
@@ -161,6 +162,11 @@ Deno.test("полный сценарий поездки", async () => {
   assertEquals(after.other.phone, `+38050000${DRIVER}`);
   assertEquals(after.car.plate, "AE 1234 XX");
   assertEquals((await ok(DRIVER, "ride.get", { id: ride.id })).ride.seatsLeft, 1);
+  // После согласия водитель видит описание и фото места.
+  const accView = await ok(DRIVER, "ride.get", { id: ride.id });
+  assert(accView.bookings[0].hasPhoto);
+  assertEquals(accView.bookings[0].pickupNote, P.note);
+  assert((await ok(DRIVER, "photo.get", { id: photoId })).dataUrl.startsWith("data:image/jpeg"));
 
   // Чат: повтор из офлайн-очереди не создаёт дубль; гео с подменой помечается.
   const cid = crypto.randomUUID();
@@ -336,6 +342,126 @@ Deno.test("без ключа TomTom карты честно недоступны
   const bare = createApp({ sql, botToken: BOT, webhookSecret: SECRET, appUrl: "", fuelPrice: 60, sendTelegram: async () => {} });
   const res = await bare(new Request("https://x/poputi/api", { method: "POST", body: JSON.stringify({ initData: await initFor(9002, "Пешеход"), action: "geo.search", params: { q: "Мост" } }) }));
   assertEquals((await res.json()).error, "maps_unavailable");
+});
+
+Deno.test("администратор: поддержка через бота, команды, жалобы, статистика", async () => {
+  const ADMIN = 684084025, USER = 9101, OTHER = 9102;
+  const calls: { method: string; body: Record<string, unknown> }[] = [];
+  let mid = 1000;
+  const adm = createApp({
+    sql, botToken: BOT, webhookSecret: SECRET, appUrl: "https://example.test/app", fuelPrice: 60, adminIds: [ADMIN],
+    tgApi: async (method: string, body: Record<string, unknown>) => { calls.push({ method, body }); return { message_id: ++mid, username: "poputka_agent" }; },
+  });
+  const hook = async (message: Record<string, unknown>) => {
+    const r = await adm(new Request("https://x/poputi/bot", { method: "POST", headers: { "x-telegram-bot-api-secret-token": SECRET }, body: JSON.stringify({ message }) }));
+    assertEquals(r.status, 200);
+  };
+  const pm = (id: number, extra: Record<string, unknown>) => ({ from: { id, first_name: "U" + id, language_code: "ru" }, chat: { id, type: "private" }, message_id: ++mid, ...extra });
+  const textsTo = (id: number) => calls.filter((c) => c.method === "sendMessage" && c.body.chat_id === id).map((c) => String(c.body.text));
+
+  // Обычный человек не может пользоваться командами администратора.
+  await hook(pm(USER, { text: "/stats" }));
+  assert(textsTo(USER).some((x) => x.includes("только для администратора")));
+
+  // Вопрос в поддержку: администратору приходят заголовок и копия, человеку — подтверждение.
+  calls.length = 0;
+  await hook(pm(USER, { text: "Не могу найти машину" }));
+  const copy = calls.find((c) => c.method === "copyMessage" && c.body.chat_id === ADMIN);
+  assert(copy, "копия вопроса у администратора");
+  assert(textsTo(ADMIN).some((x) => x.includes("Обращение от") && x.includes(String(USER))));
+  assert(textsTo(USER).some((x) => x.includes("Передали в поддержку")));
+  const copyId = mid - 1; // copyMessage вернул предпоследний id (последний — подтверждение пользователю)
+  // Администратор отвечает ответом на копию — ответ уходит человеку.
+  calls.length = 0;
+  await hook({ ...pm(ADMIN, { text: "Попробуйте выбрать время «Через 15 мин»" }), reply_to_message: { message_id: copyId } });
+  assert(calls.some((c) => c.method === "copyMessage" && c.body.chat_id === USER && c.body.from_chat_id === ADMIN), "ответ дошёл");
+  assert(textsTo(USER).some((x) => x.includes("Ответ поддержки")));
+
+  // Сообщения из групп бот игнорирует.
+  calls.length = 0;
+  await hook({ from: { id: USER, first_name: "U" }, chat: { id: -100123, type: "supergroup" }, message_id: 5, text: "привет" });
+  assertEquals(calls.length, 0);
+
+  // Ссылки на группы: неверную не принимает, верную сохраняет, человек видит кнопки по своей роли.
+  calls.length = 0;
+  await hook(pm(ADMIN, { text: "/setgroup drivers http://evil.example" }));
+  assert(textsTo(ADMIN).some((x) => x.includes("Пример")));
+  await hook(pm(ADMIN, { text: "/setgroup drivers https://t.me/+Drivers123" }));
+  await hook(pm(ADMIN, { text: "/setgroup all https://t.me/poputi_dnipro" }));
+  calls.length = 0;
+  await hook(pm(USER, { text: "/groups" }));
+  const kb = JSON.stringify(calls.find((c) => c.body.chat_id === USER)?.body.reply_markup);
+  // Пассажир видит общую группу, а группу водителей — нет.
+  assert(kb.includes("https://t.me/poputi_dnipro") && !kb.includes("Drivers123"), "кнопки групп по роли");
+
+  // Статистика для администратора.
+  calls.length = 0;
+  await hook(pm(ADMIN, { text: "/stats" }));
+  assert(textsTo(ADMIN).some((x) => x.includes("Статистика") && x.includes("Карты сегодня")));
+  const api = async (id: number, action: string, params: unknown = {}) => {
+    const r = await adm(new Request("https://x/poputi/api", { method: "POST", body: JSON.stringify({ initData: await initFor(id, "U" + id), action, params }) }));
+    return await r.json();
+  };
+  const st = await api(ADMIN, "admin.stats");
+  assert(st.ok && st.data.users.total > 0 && st.data.byHour.length === 24);
+  assertEquals((await api(USER, "admin.stats")).error, "forbidden");
+  const me = await api(ADMIN, "me.get");
+  assertEquals(me.data.admin, true);
+  assertEquals(me.data.groups.drivers, "https://t.me/+Drivers123");
+  assertEquals((await api(USER, "me.get")).data.admin, false);
+
+  // Пауза и снятие паузы командой.
+  await hook(pm(ADMIN, { text: `/pause ${OTHER}` }));
+  await ok(OTHER, "me.get", {}, "Другой");
+  await hook(pm(ADMIN, { text: `/pause ${OTHER}` }));
+  assertEquals((await ok(OTHER, "me.get")).user.paused, true);
+  await hook(pm(ADMIN, { text: `/unpause ${OTHER}` }));
+  assertEquals((await ok(OTHER, "me.get")).user.paused, false);
+});
+
+Deno.test("режим тестирования, скрытие заметки до согласия, удаление данных", async () => {
+  const ADMIN = 684084025;
+  const adm = createApp({ sql, botToken: BOT, webhookSecret: SECRET, appUrl: "", fuelPrice: 60, adminIds: [ADMIN], tgApi: async () => ({ message_id: 1 }) });
+  const api = async (id: number, action: string, params: unknown = {}) => {
+    const r = await adm(new Request("https://x/poputi/api", { method: "POST", body: JSON.stringify({ initData: await initFor(id, "Адмін"), action, params }) }));
+    const j = await r.json();
+    if (!j.ok) throw new Error(action + " -> " + j.error);
+    return j.data;
+  };
+  await api(ADMIN, "me.get");
+  await bot(contact(ADMIN, ADMIN, "+380684084025"));
+  await api(ADMIN, "me.save", { firstName: "Адмін", role: "driver", rulesAccepted: true, car: { makeModel: "Tesla Model 3", color: "white", plate: "AE0001AA", seats: 4 } });
+  const ride = await api(ADMIN, "ride.create", { from: A, to: B, departAt: soon(), seats: 2, price: 40 });
+  // Без режима тестирования своя поездка не находится.
+  assert(!(await api(ADMIN, "search", { pickup: P, drop: D, at: soon() })).results.some((r: { rideId: string }) => r.rideId === ride.id));
+  await api(ADMIN, "admin.testMode", { on: true });
+  assert((await api(ADMIN, "search", { pickup: P, drop: D, at: soon() })).results.some((r: { rideId: string }) => r.rideId === ride.id));
+  const bk = await api(ADMIN, "booking.create", { rideId: ride.id, pickup: { ...P, note: "Синий навес" }, drop: D, price: 25 });
+  // Водитель до согласия не видит заметку о месте; пассажир свою видит.
+  assertEquals((await api(ADMIN, "ride.get", { id: ride.id })).bookings[0].pickupNote, "");
+  assertEquals((await api(ADMIN, "booking.get", { id: bk.id, as: "driver" })).booking.pickup.note, "");
+  assertEquals((await api(ADMIN, "booking.get", { id: bk.id })).booking.pickup.note, "Синий навес");
+  await api(ADMIN, "booking.respond", { id: bk.id, action: "accept" });
+  assertEquals((await api(ADMIN, "ride.get", { id: ride.id })).bookings[0].pickupNote, "Синий навес");
+  await api(ADMIN, "booking.finish", { id: bk.id });
+  assertEquals((await api(ADMIN, "review.create", { bookingId: bk.id, stars: 1 })).test, true); // себе не ставим
+  assertEquals((await api(ADMIN, "me.get")).rating.reviews, 0);
+  // Тестовые поездки не портят статистику.
+  const before = (await api(ADMIN, "admin.stats")).bookings.d7;
+  await api(ADMIN, "admin.testMode", { on: false });
+
+  // Удаление данных: активная поездка отменяется, собеседник предупреждён, аккаунт стёрт.
+  const del = 9201;
+  await ok(del, "me.get", {}, "Удаляюсь");
+  await bot(contact(del, del, "+380509201000"));
+  await ok(del, "me.save", { firstName: "Удаляюсь", role: "passenger", rulesAccepted: true });
+  const b2 = await ok(del, "booking.create", { rideId: ride.id, pickup: P, drop: D, price: 25 });
+  await ok(del, "me.delete");
+  const [gone] = await sql`select 1 from poputi.users where id = ${del}`;
+  assertEquals(gone, undefined);
+  const [bb] = await sql`select 1 from poputi.bookings where id = ${b2.id}`;
+  assertEquals(bb, undefined);
+  assertEquals((await api(ADMIN, "admin.stats")).bookings.d7, before);
 });
 
 Deno.test("health отвечает и прибирает", async () => {

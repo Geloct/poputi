@@ -185,6 +185,34 @@ with sync_playwright() as pw:
     expect(drv.get_by_text("★ 4,0")).to_be_visible(timeout=10000)  # отзыв открылся: оценили оба
     shot(drv, "13_home_driver")
 
+    # Администрирование (в локальном запуске администратор — водитель 1001)
+    drv.get_by_role("link", name=re.compile("Администрирование")).click()
+    expect(drv.get_by_text("Пользователи")).to_be_visible(timeout=10000)
+    expect(drv.get_by_text("Часы пик (заявки за 30 дней)")).to_be_visible()
+    drv.get_by_label("Общая группа").fill("http://bad.example")
+    drv.get_by_role("button", name="Сохранить").click()
+    expect(drv.get_by_text("Ссылка должна быть на Telegram")).to_be_visible()
+    drv.get_by_label("Общая группа").fill("https://t.me/poputi_dnipro")
+    drv.get_by_label("Группа водителей").fill("https://t.me/+Drivers123")
+    drv.get_by_role("button", name="Сохранить").click()
+    expect(drv.get_by_text("Сохранено")).to_be_visible()
+    drv.get_by_role("button", name="Включить").click()
+    expect(drv.get_by_role("button", name="Выключить")).to_be_visible()
+    drv.wait_for_timeout(500)
+    drv.screenshot(path=SHOTS + "15_admin.png", full_page=True)
+    drv.get_by_role("link", name="← Назад").click()
+    expect(drv.get_by_role("button", name="Группа водителей")).to_be_visible()
+    expect(drv.get_by_role("button", name="Написать в поддержку")).to_be_visible()
+    # пассажиру группа водителей не показывается
+    pas.reload()
+    expect(pas.get_by_role("button", name="Общая группа")).to_be_visible(timeout=10000)
+    expect(pas.get_by_role("button", name="Группа водителей")).to_have_count(0)
+    # Конфиденциальность
+    pas.get_by_role("link", name="Профиль").click()
+    pas.get_by_role("link", name="Конфиденциальность").click()
+    expect(pas.get_by_text("Кто что видит")).to_be_visible()
+    shot(pas, "16_privacy")
+
     # Тёмная тема из профиля
     drv.get_by_role("link", name="Профиль").click()
     drv.get_by_label("Тема").select_option("dark")

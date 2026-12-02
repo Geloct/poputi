@@ -146,3 +146,15 @@ select.in { padding: 0 10px; }
 /* Варианты маршрута */
 .routeopt { border: 2px solid var(--line); text-align: left; gap: 4px; }
 .routeopt[aria-pressed="true"] { border-color: var(--accent); }
+
+/* Панель администратора */
+.tile { gap: 2px; }
+.tile .big { font-size: 26px; font-weight: 800; }
+.bar { display: flex; align-items: center; gap: 10px; }
+.bar .small { width: 92px; flex: none; }
+.track { flex: 1; height: 10px; border-radius: 5px; background: var(--soft); overflow: hidden; }
+.track span { display: block; height: 100%; background: var(--accent); border-radius: 5px; }
+.hours { display: flex; align-items: flex-end; gap: 2px; height: 90px; }
+.hours span { flex: 1; height: 100%; display: flex; align-items: flex-end; }
+.hours i { display: block; width: 100%; min-height: 2px; background: var(--accent); border-radius: 3px 3px 0 0; }
+.cmp { display: flex; flex-direction: column; gap: 4px; padding: 10px 0; border-top: 1px solid var(--line); }

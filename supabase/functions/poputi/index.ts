@@ -12,6 +12,7 @@
 //   APP_URL         — адрес мини-приложения (https://…)
 //   FUEL_PRICE_UAH  — текущая цена литра бензина, грн (например 58.5)
 //   TOMTOM_KEY      — ключ TomTom: адреса, маршруты, пробки (необязательно; без него карта без маршрутов)
+//   ADMIN_IDS       — Telegram ID администраторов через запятую (статистика, поддержка, жалобы)
 // SUPABASE_DB_URL Supabase задаёт сам.
 
 import postgres from "npm:postgres@3.4.5";
@@ -267,6 +268,17 @@ const NOTE: Record<string, Record<string, string>> = {
     msg_new: "{name}: нове повідомлення в чаті поїздки.",
     arrived: "{name}: «Я на місці».",
     paused: "Акаунт на перевірці після скарг. Напишіть у підтримку.",
+    group_all: "Загальна група", group_drivers: "Група водіїв", group_passengers: "Група пасажирів",
+    groups_title: "Наші групи — приєднуйтеся:", no_groups: "Групи ще не створені.",
+    support_hint: "Питання чи проблема? Просто напишіть повідомлення сюди — його прочитає адміністратор. Групи: /groups",
+    support_sent: "Передали в підтримку. Відповідь прийде сюди.", support_slow: "Забагато повідомлень. Зачекайте трохи.",
+    support_reply: "Відповідь підтримки:", support_from: "Звернення від", support_how: "Щоб відповісти, відповідайте (Reply) на повідомлення нижче.",
+    support_delivered: "Відповідь надіслано.", support_unknown: "Не знайшов, кому це відповідь. Відповідайте на пересланe повідомлення користувача.",
+    admin_only: "Ця команда лише для адміністратора.",
+    admin_help: "Команди адміністратора:\n/stats — статистика\n/setgroup all|drivers|passengers https://t.me/… — посилання на групу (або - щоб прибрати)\n/pause ID, /unpause ID — пауза акаунта\nЩоб відповісти на звернення — Reply на повідомлення користувача.",
+    setgroup_ok: "Посилання збережено.", setgroup_usage: "Приклад: /setgroup drivers https://t.me/+AbCdEf (або /setgroup drivers - щоб прибрати)",
+    delete_confirm: "Це видалить ваш акаунт, машину, точки й поїздки без можливості відновлення. Щоб підтвердити, надішліть: /delete_me yes",
+    deleted: "Ваші дані видалено. Дякуємо, що були з нами.",
   },
   ru: {
     open: "Открыть «По пути»",
@@ -287,6 +299,17 @@ const NOTE: Record<string, Record<string, string>> = {
     msg_new: "{name}: новое сообщение в чате поездки.",
     arrived: "{name}: «Я на месте».",
     paused: "Аккаунт на проверке после жалоб. Напишите в поддержку.",
+    group_all: "Общая группа", group_drivers: "Группа водителей", group_passengers: "Группа пассажиров",
+    groups_title: "Наши группы — присоединяйтесь:", no_groups: "Группы ещё не созданы.",
+    support_hint: "Вопрос или проблема? Просто напишите сообщение сюда — его прочитает администратор. Группы: /groups",
+    support_sent: "Передали в поддержку. Ответ придёт сюда.", support_slow: "Слишком много сообщений. Подождите немного.",
+    support_reply: "Ответ поддержки:", support_from: "Обращение от", support_how: "Чтобы ответить, ответьте (Reply) на сообщение ниже.",
+    support_delivered: "Ответ отправлен.", support_unknown: "Не нашёл, кому это ответ. Отвечайте на пересланное сообщение пользователя.",
+    admin_only: "Эта команда только для администратора.",
+    admin_help: "Команды администратора:\n/stats — статистика\n/setgroup all|drivers|passengers https://t.me/… — ссылка на группу (или - чтобы убрать)\n/pause ID, /unpause ID — пауза аккаунта\nЧтобы ответить на обращение — Reply на сообщение пользователя.",
+    setgroup_ok: "Ссылка сохранена.", setgroup_usage: "Пример: /setgroup drivers https://t.me/+AbCdEf (или /setgroup drivers - чтобы убрать)",
+    delete_confirm: "Это удалит ваш аккаунт, машину, точки и поездки без возможности восстановления. Чтобы подтвердить, отправьте: /delete_me yes",
+    deleted: "Ваши данные удалены. Спасибо, что были с нами.",
   },
 };
 function note(lang: string, key: string, vars: Record<string, string | number> = {}): string {
@@ -306,30 +329,143 @@ export type Deps = {
   fetch?: typeof fetch;
   now?: () => Date;
   sendTelegram?: (chatId: number, text: string, buttonUrl?: string, buttonText?: string) => Promise<void>;
+  tgApi?: (method: string, body: Any) => Promise<Any>;
+  adminIds?: number[];
 };
 
 export function createApp(deps: Deps) {
   const { sql } = deps;
   const now = deps.now ?? (() => new Date());
 
-  const send = deps.sendTelegram ?? (async (chatId, text, buttonUrl, buttonText) => {
-    const body: Any = { chat_id: chatId, text };
-    if (buttonUrl) body.reply_markup = { inline_keyboard: [[{ text: buttonText, web_app: { url: buttonUrl } }]] };
-    const ctl = new AbortController();
-    const t = setTimeout(() => ctl.abort(), 3000);
-    try {
-      await fetch(`https://api.telegram.org/bot${deps.botToken}/sendMessage`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify(body),
-        signal: ctl.signal,
-      });
-    } catch (_) {
-      // уведомление не критично: данные уже сохранены
-    } finally {
-      clearTimeout(t);
+  // Любой вызов Telegram Bot API. Ошибки не роняют запрос: данные уже сохранены.
+  async function tgApi(method: string, body: Any): Promise<Any> {
+    if (deps.tgApi) return await deps.tgApi(method, body);
+    if (deps.sendTelegram) {
+      if (method === "sendMessage") {
+        const b = body.reply_markup?.inline_keyboard?.[0]?.[0];
+        await deps.sendTelegram(body.chat_id, body.text, b?.web_app?.url, b?.text);
+      }
+      return { message_id: 0 };
     }
-  });
+    try {
+      const res = await fetch(`https://api.telegram.org/bot${deps.botToken}/${method}`, {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), signal: AbortSignal.timeout(4000),
+      });
+      const j = await res.json();
+      return j.ok ? j.result : null;
+    } catch (_) { return null; }
+  }
+  async function send(chatId: number, text: string, buttonUrl?: string, buttonText?: string, extraRows?: Any[][]) {
+    if (!chatId || chatId < 0) return null; // в группы бот сам ничего не пишет
+    const kb: Any[][] = [];
+    if (buttonUrl) kb.push([{ text: buttonText, web_app: { url: buttonUrl } }]);
+    if (extraRows) kb.push(...extraRows);
+    const body: Any = { chat_id: chatId, text };
+    if (kb.length) body.reply_markup = { inline_keyboard: kb };
+    return await tgApi("sendMessage", body);
+  }
+
+  // ── администратор, настройки, группы ──
+  const isAdmin = (id: number) => (deps.adminIds || []).includes(Number(id));
+  function requireAdmin(id: number) { if (!isAdmin(id)) throw new AppError("forbidden", 403); }
+  async function getSetting(key: string) {
+    const [r] = await sql`select value from poputi.settings where key = ${key}`;
+    return r?.value ?? "";
+  }
+  async function setSetting(key: string, value: string) {
+    await sql`insert into poputi.settings (key, value) values (${key}, ${value})
+              on conflict (key) do update set value = excluded.value, updated_at = now()`;
+  }
+  const GROUP_KEYS = ["all", "drivers", "passengers"] as const;
+  async function groupLinks() {
+    const rows = await sql`select key, value from poputi.settings where key like 'group_%'`;
+    const out: Record<string, string> = {};
+    for (const r of rows) out[String(r.key).slice(6)] = r.value;
+    return out;
+  }
+  function validGroupLink(v: string) { return /^https:\/\/t\.me\/[A-Za-z0-9_+\/-]{2,100}$/.test(v); }
+  async function groupRows(lang: string, role: string) {
+    const g = await groupLinks();
+    const rows: Any[][] = [];
+    if (g.all) rows.push([{ text: note(lang, "group_all"), url: g.all }]);
+    if (g.drivers && role !== "passenger") rows.push([{ text: note(lang, "group_drivers"), url: g.drivers }]);
+    if (g.passengers && role !== "driver") rows.push([{ text: note(lang, "group_passengers"), url: g.passengers }]);
+    return rows;
+  }
+  let botName: string | null = null;
+  async function botUsername() {
+    if (botName === null) { const me = await tgApi("getMe", {}); botName = me?.username || ""; }
+    return botName;
+  }
+  async function notifyAdmins(text: string) {
+    for (const a of deps.adminIds || []) await send(a, text);
+  }
+
+  // ── статистика ──
+  async function statsData() {
+    const T = sql`(date_trunc('day', now() at time zone 'Europe/Kyiv') at time zone 'Europe/Kyiv')`;
+    const [u] = await sql`
+      select count(*)::int as total,
+        count(*) filter (where registered_at is not null)::int as registered,
+        (select count(*)::int from poputi.cars) as drivers,
+        count(*) filter (where created_at >= ${T})::int as new_today,
+        count(*) filter (where created_at >= now() - interval '7 days')::int as new_7d,
+        count(*) filter (where last_seen_at >= now() - interval '24 hours')::int as active_24h,
+        count(*) filter (where last_seen_at >= now() - interval '7 days')::int as active_7d,
+        count(*) filter (where paused)::int as paused
+      from poputi.users`;
+    const [r] = await sql`
+      select count(*) filter (where created_at >= ${T})::int as today,
+             count(*) filter (where created_at >= now() - interval '7 days')::int as d7
+      from poputi.rides`;
+    // Поездки администратора с самим собой (режим тестирования) в статистику не попадают.
+    const [b] = await sql`
+      select count(*) filter (where b.created_at >= ${T})::int as today,
+        count(*) filter (where b.created_at >= now() - interval '7 days')::int as d7,
+        count(*) filter (where b.created_at >= now() - interval '7 days' and b.accepted_at is not null)::int as accepted_7d,
+        count(*) filter (where b.created_at >= now() - interval '7 days' and b.status = 'done')::int as done_7d,
+        count(*) filter (where b.created_at >= now() - interval '7 days' and b.status = 'cancelled')::int as cancelled_7d,
+        count(*) filter (where b.created_at >= now() - interval '7 days' and b.status = 'expired')::int as expired_7d,
+        count(*) filter (where b.created_at >= now() - interval '7 days' and b.status = 'declined')::int as declined_7d
+      from poputi.bookings b join poputi.rides rr on rr.id = b.ride_id where b.passenger_id <> rr.driver_id`;
+    const [q] = await sql`
+      select round(avg(stars)::numeric, 2) as avg, count(*)::int as n,
+        count(*) filter (where created_at >= now() - interval '7 days')::int as n_7d
+      from poputi.visible_reviews`;
+    const [c] = await sql`select count(*) filter (where created_at >= now() - interval '7 days')::int as d7 from poputi.complaints`;
+    const hours = await sql`
+      select extract(hour from b.created_at at time zone 'Europe/Kyiv')::int as h, count(*)::int as n
+      from poputi.bookings b join poputi.rides rr on rr.id = b.ride_id
+      where b.created_at >= now() - interval '30 days' and b.passenger_id <> rr.driver_id group by 1 order by 1`;
+    const [m] = await sql`select coalesce(sum(n), 0)::int as n from poputi.api_usage
+                          where day = (now() at time zone 'Europe/Kyiv')::date`;
+    const byHour = Array.from({ length: 24 }, (_, h) => hours.find((x: Any) => x.h === h)?.n ?? 0);
+    return {
+      users: u, rides: r, bookings: b, complaints7d: c.d7,
+      rating: { avg: q.avg != null ? Number(q.avg) : null, reviews: q.n, reviews7d: q.n_7d },
+      byHour, maps: { today: m.n, limit: 2500 },
+    };
+  }
+  async function statsText(lang: string) {
+    const s = await statsData();
+    const ru = lang === "ru";
+    const peak = s.byHour.map((n: number, h: number) => [n, h]).sort((a: number[], b: number[]) => b[0] - a[0]).filter((x: number[]) => x[0] > 0).slice(0, 3)
+      .map((x: number[]) => `${String(x[1]).padStart(2, "0")}:00`).join(", ") || "—";
+    const conv = s.bookings.d7 ? Math.round((s.bookings.done_7d / s.bookings.d7) * 100) : 0;
+    return [
+      ru ? "📊 Статистика «По пути»" : "📊 Статистика «По дорозі»",
+      "",
+      (ru ? "Пользователи: " : "Користувачі: ") + `${s.users.total} (${ru ? "зарегистрированы" : "зареєстровані"} ${s.users.registered}, ${ru ? "водителей" : "водіїв"} ${s.users.drivers})`,
+      (ru ? "Новые: сегодня " : "Нові: сьогодні ") + `${s.users.new_today}, ${ru ? "за 7 дней" : "за 7 днів"} ${s.users.new_7d}`,
+      (ru ? "Активные: 24 ч " : "Активні: 24 год ") + `${s.users.active_24h}, ${ru ? "7 дней" : "7 днів"} ${s.users.active_7d}`,
+      (ru ? "Маршруты: сегодня " : "Маршрути: сьогодні ") + `${s.rides.today}, ${ru ? "за 7 дней" : "за 7 днів"} ${s.rides.d7}`,
+      (ru ? "Заявки за 7 дней: " : "Запити за 7 днів: ") + `${s.bookings.d7} → ${ru ? "приняты" : "прийнято"} ${s.bookings.accepted_7d}, ${ru ? "поездок" : "поїздок"} ${s.bookings.done_7d} (${conv}%)`,
+      (ru ? "Не состоялись: отменены " : "Не відбулися: скасовано ") + `${s.bookings.cancelled_7d}, ${ru ? "истекли" : "минули"} ${s.bookings.expired_7d}, ${ru ? "отклонены" : "відхилено"} ${s.bookings.declined_7d}`,
+      (ru ? "Рейтинг: " : "Рейтинг: ") + `${s.rating.avg ?? "—"} (${ru ? "отзывов" : "відгуків"} ${s.rating.reviews}), ${ru ? "жалоб за 7 дней" : "скарг за 7 днів"} ${s.complaints7d}, ${ru ? "на паузе" : "на паузі"} ${s.users.paused}`,
+      (ru ? "Часы пик: " : "Години пік: ") + peak,
+      (ru ? "Карты сегодня: " : "Карти сьогодні: ") + `${s.maps.today} / ${s.maps.limit}`,
+    ].join("\n");
+  }
 
   async function notify(userId: number, key: string, vars: Record<string, string | number> = {}, path = "") {
     const [u] = await sql`select lang from poputi.users where id = ${userId}`;
@@ -357,6 +493,9 @@ export function createApp(deps: Deps) {
     }
     const v = await res.json();
     ttCache.set(ck, { t: Date.now(), v });
+    const kind = path.split("/")[0];
+    await sql`insert into poputi.api_usage (day, kind, n) values ((now() at time zone 'Europe/Kyiv')::date, ${kind}, 1)
+              on conflict (day, kind) do update set n = poputi.api_usage.n + 1`;
     if (ttCache.size > 400) ttCache.delete(ttCache.keys().next().value as string);
     return v;
   }
@@ -541,6 +680,8 @@ export function createApp(deps: Deps) {
         trips: trips.map((t: Any) => ({ ...t, needsReview: t.status === "done" && !t.reviewed })),
         rides,
         rating: await ratingOf(tg.id),
+        admin: isAdmin(tg.id), testMode: isAdmin(tg.id) && !!u.test_mode,
+        groups: await groupLinks(), bot: await botUsername(),
         config: { maps: !!deps.tomtomKey, fuelPrice: deps.fuelPrice, litersPerKm: CFG.litersPerKm, roadFactor: CFG.roadFactor, minPrice: CFG.minPrice, center: CFG.cityCenter },
       };
     },
@@ -611,7 +752,8 @@ export function createApp(deps: Deps) {
         where ph.id = ${id} and (
           ph.owner_id = ${tg.id}
           or exists (select 1 from poputi.bookings b join poputi.rides r on r.id = b.ride_id
-                     where b.pickup_photo_id = ph.id and (b.passenger_id = ${tg.id} or r.driver_id = ${tg.id}))
+                     where b.pickup_photo_id = ph.id
+                       and (b.passenger_id = ${tg.id} or (r.driver_id = ${tg.id} and b.status in ('accepted', 'done'))))
           or exists (select 1 from poputi.messages m join poputi.bookings b on b.id = m.booking_id
                      join poputi.rides r on r.id = b.ride_id
                      where m.photo_id = ph.id and (b.passenger_id = ${tg.id} or r.driver_id = ${tg.id})))`;
@@ -714,7 +856,7 @@ export function createApp(deps: Deps) {
       for (const b of rows) {
         bookings.push({
           id: b.id, status: b.status, price: b.price, counterPrice: b.counter_price, detourMin: b.detour_min,
-          pickupNote: b.pickup_note, hasPhoto: !!b.pickup_photo_id, dropLabel: b.drop_label, pickupEta: b.pickup_eta, luggage: b.luggage,
+          pickupNote: b.status === "accepted" ? b.pickup_note : "", hasPhoto: b.status === "accepted" && !!b.pickup_photo_id, dropLabel: b.drop_label, pickupEta: b.pickup_eta, luggage: b.luggage,
           walkM: b.walk_m, meet: b.meet_lat != null ? { lat: Number(b.meet_lat), lng: Number(b.meet_lng) } : null,
           passenger: { ...publicUser({ id: b.passenger_id, first_name: b.first_name }), ...(await ratingOf(Number(b.passenger_id))) },
         });
@@ -750,12 +892,13 @@ export function createApp(deps: Deps) {
       const P = pt(p.pickup), D = pt(p.drop);
       const at = new Date(num(p.at));
       const bag = luggage(p.luggage ?? 0);
+      const selfOk = isAdmin(tg.id) && !!u.test_mode;
       const rides = await sql`
         select r.*, u.first_name, c.make_model, c.color
         from poputi.rides r
         join poputi.users u on u.id = r.driver_id and not u.paused
         left join poputi.cars c on c.user_id = r.driver_id
-        where r.status = 'open' and r.seats_left > 0 and r.driver_id <> ${tg.id} and r.max_luggage >= ${bag}
+        where r.status = 'open' and r.seats_left > 0 and (r.driver_id <> ${tg.id} or ${selfOk}) and r.max_luggage >= ${bag}
           and r.depart_at between ${new Date(at.getTime() - 3 * 3600000)} and ${new Date(at.getTime() + 2 * 3600000)}
           and r.depart_at > now() - interval '15 minutes'
           and not exists (select 1 from poputi.blocks bl where (bl.user_id = ${tg.id} and bl.blocked_id = r.driver_id)
@@ -793,7 +936,7 @@ export function createApp(deps: Deps) {
       assertRegistered(u);
       const [r] = await sql`select * from poputi.rides where id = ${uuid(p.rideId)}`;
       if (!r || r.status !== "open" || r.seats_left < 1) throw new AppError("ride_unavailable");
-      if (Number(r.driver_id) === tg.id) throw new AppError("own_ride");
+      if (Number(r.driver_id) === tg.id && !(isAdmin(tg.id) && u.test_mode)) throw new AppError("own_ride");
       if (await isBlocked(tg.id, Number(r.driver_id))) throw new AppError("ride_unavailable");
       const [drv] = await sql`select paused from poputi.users where id = ${r.driver_id}`;
       if (drv?.paused) throw new AppError("ride_unavailable");
@@ -898,7 +1041,9 @@ export function createApp(deps: Deps) {
     // Экран поездки: детали, собеседник и новые сообщения.
     async "booking.get"(tg, p) {
       const b = await bookingFor(tg.id, uuid(p.id));
-      const iAmDriver = Number(b.driver_id) === tg.id;
+      // В режиме тестирования администратор — обе стороны; сторону выбирает экран.
+      const self = Number(b.driver_id) === Number(b.passenger_id);
+      const iAmDriver = self ? p.as === "driver" : Number(b.driver_id) === tg.id;
       const otherId = iAmDriver ? Number(b.passenger_id) : Number(b.driver_id);
       const [o] = await sql`select first_name, phone from poputi.users where id = ${otherId}`;
       const [car] = await sql`select make_model, color, plate from poputi.cars where user_id = ${b.driver_id}`;
@@ -912,7 +1057,11 @@ export function createApp(deps: Deps) {
         booking: {
           id: b.id, status: b.status, price: b.price, counterPrice: b.counter_price, iAmDriver,
           fromLabel: b.from_label, toLabel: b.to_label, dropLabel: b.drop_label, departAt: b.depart_at, pickupEta: b.pickup_eta,
-          pickup: { lat: Number(b.pickup_lat), lng: Number(b.pickup_lng), note: b.pickup_note, photoId: b.pickup_photo_id },
+          pickup: {
+            lat: Number(b.pickup_lat), lng: Number(b.pickup_lng),
+            // Водитель видит описание и фото места только после согласия.
+            note: !iAmDriver || accepted ? b.pickup_note : "", photoId: !iAmDriver || accepted ? b.pickup_photo_id : null,
+          },
           luggage: b.luggage,
           walkM: b.walk_m, meet: b.meet_lat != null ? { lat: Number(b.meet_lat), lng: Number(b.meet_lng) } : null,
           reviewed: !!rev,
@@ -973,6 +1122,7 @@ export function createApp(deps: Deps) {
       const b = await bookingFor(tg.id, uuid(p.bookingId));
       if (b.status !== "done") throw new AppError("bad_state");
       const target = Number(b.driver_id) === tg.id ? Number(b.passenger_id) : Number(b.driver_id);
+      if (target === tg.id) return { ok: true, test: true }; // режим тестирования: на рейтинг не влияет
       const stars = Math.round(num(p.stars));
       if (stars < 1 || stars > 5) throw new AppError("bad_request");
       const tags = (Array.isArray(p.tags) ? p.tags : []).filter((t: string) => ALL_TAGS.has(t)).slice(0, 6);
@@ -1002,6 +1152,52 @@ export function createApp(deps: Deps) {
         await sql`update poputi.users set paused = true where id = ${target}`;
         await notify(target, "paused");
       }
+      const [au] = await sql`select first_name from poputi.users where id = ${tg.id}`;
+      const [tu] = await sql`select first_name from poputi.users where id = ${target}`;
+      await notifyAdmins(`⚠️ Скарга / жалоба\n${au?.first_name} (${tg.id}) → ${tu?.first_name} (${target})\n«${str(p.text, 300)}»\n` +
+        `Скарг за 30 днів: ${n}${n >= CFG.complaintsToPause ? " — акаунт на паузі" : ""}\n/unpause ${target}  /pause ${target}`);
+      return { ok: true };
+    },
+
+    // «Удалить мои данные»: отменяем активные поездки, предупреждаем собеседников и стираем аккаунт.
+    async "me.delete"(tg) {
+      await deleteUser(tg.id);
+      return { ok: true };
+    },
+
+    async "admin.stats"(tg) {
+      requireAdmin(tg.id);
+      return await statsData();
+    },
+    async "admin.complaints"(tg) {
+      requireAdmin(tg.id);
+      const rows = await sql`
+        select c.id, c.text, c.created_at, c.author_id, a.first_name as author, c.target_id, t.first_name as target, t.paused,
+          (select count(distinct author_id)::int from poputi.complaints c2 where c2.target_id = c.target_id and c2.created_at > now() - interval '30 days') as n30
+        from poputi.complaints c join poputi.users a on a.id = c.author_id join poputi.users t on t.id = c.target_id
+        order by c.created_at desc limit 30`;
+      return { complaints: rows.map((r: Any) => ({ ...r, author_id: Number(r.author_id), target_id: Number(r.target_id) })) };
+    },
+    async "admin.user"(tg, p) {
+      requireAdmin(tg.id);
+      const id = Math.round(num(p.userId));
+      if (p.action === "pause") await sql`update poputi.users set paused = true where id = ${id}`;
+      else if (p.action === "unpause") await sql`update poputi.users set paused = false where id = ${id}`;
+      else throw new AppError("bad_request");
+      return { ok: true };
+    },
+    async "admin.groups"(tg, p) {
+      requireAdmin(tg.id);
+      for (const k of GROUP_KEYS) {
+        const v = str(p[k], 120);
+        if (v && !validGroupLink(v)) throw new AppError("bad_link");
+        await setSetting("group_" + k, v);
+      }
+      return { groups: await groupLinks() };
+    },
+    async "admin.testMode"(tg, p) {
+      requireAdmin(tg.id);
+      await sql`update poputi.users set test_mode = ${!!p.on} where id = ${tg.id}`;
       return { ok: true };
     },
 
@@ -1013,30 +1209,113 @@ export function createApp(deps: Deps) {
     },
   };
 
+  async function deleteUser(id: number) {
+    const rides = await sql`update poputi.rides set status = 'cancelled' where driver_id = ${id} and status = 'open' returning id`;
+    const affected = await sql`
+      update poputi.bookings b set status = 'cancelled' from poputi.rides r
+      where r.id = b.ride_id and b.status in ('pending', 'countered', 'accepted') and (b.passenger_id = ${id} or r.driver_id = ${id})
+      returning b.passenger_id, r.driver_id`;
+    for (const a of affected) {
+      const other = Number(a.passenger_id) === id ? Number(a.driver_id) : Number(a.passenger_id);
+      if (other !== id) await notify(other, "booking_cancelled", { name: "—" });
+    }
+    void rides;
+    await sql`delete from poputi.users where id = ${id}`;
+  }
+
   // ── вебхук бота ──
 
   async function onBotUpdate(update: Any) {
     const msg = update?.message;
-    if (!msg?.from) return;
+    if (!msg?.from || msg.chat?.type !== "private") return; // в группах бот молчит
     const from = msg.from;
     const lang = from.language_code === "ru" ? "ru" : "uk";
     await sql`
       insert into poputi.users (id, first_name, username, lang)
       values (${from.id}, ${str(from.first_name, 64)}, ${from.username ?? null}, ${lang})
       on conflict (id) do update set username = excluded.username, last_seen_at = now()`;
-    const [u] = await sql`select lang from poputi.users where id = ${from.id}`;
+    const [u] = await sql`select lang, role, first_name, username, paused from poputi.users where id = ${from.id}`;
+    const L = u.lang;
+    const admin = isAdmin(from.id);
+    const app = () => [deps.appUrl || undefined, note(L, "open")] as const;
     if (msg.contact) {
       // Номер засчитывается, только если человек отправил СВОЙ контакт.
       if (msg.contact.user_id === from.id) {
         const phone = String(msg.contact.phone_number || "").replace(/[^\d+]/g, "");
         await sql`update poputi.users set phone = ${phone}, phone_verified_at = now() where id = ${from.id}`;
-        await send(from.id, note(u.lang, "phone_ok"), deps.appUrl || undefined, note(u.lang, "open"));
+        await send(from.id, note(L, "phone_ok"), ...app());
       } else {
-        await send(from.id, note(u.lang, "phone_not_yours"));
+        await send(from.id, note(L, "phone_not_yours"));
       }
       return;
     }
-    await send(from.id, note(u.lang, "start"), deps.appUrl || undefined, note(u.lang, "open"));
+    const text = String(msg.text || "").trim();
+    const [cmd, ...args] = text.startsWith("/") ? text.split(/\s+/) : [""];
+    const command = cmd.toLowerCase().replace(/@.*/, "");
+
+    // Администратор отвечает пользователю ответом на его пересланное сообщение.
+    if (admin && msg.reply_to_message && !command) {
+      const [th] = await sql`select user_id from poputi.support_threads
+                             where admin_chat_id = ${from.id} and admin_message_id = ${msg.reply_to_message.message_id}`;
+      if (th) {
+        const [tu] = await sql`select lang from poputi.users where id = ${th.user_id}`;
+        await send(Number(th.user_id), note(tu?.lang || "uk", "support_reply"));
+        await tgApi("copyMessage", { chat_id: Number(th.user_id), from_chat_id: from.id, message_id: msg.message_id });
+        await send(from.id, "✅ " + note(L, "support_delivered"));
+      } else await send(from.id, note(L, "support_unknown"));
+      return;
+    }
+
+    if (command === "/start" || command === "/help") {
+      await send(from.id, note(L, "start") + "\n\n" + note(L, "support_hint"), ...app(), await groupRows(L, u.role));
+      if (admin) await send(from.id, note(L, "admin_help"));
+      return;
+    }
+    if (command === "/groups") {
+      const rows = await groupRows(L, u.role);
+      await send(from.id, note(L, rows.length ? "groups_title" : "no_groups"), undefined, undefined, rows);
+      return;
+    }
+    if (command === "/delete_me") {
+      if (args[0] !== "yes") { await send(from.id, note(L, "delete_confirm")); return; }
+      await deleteUser(from.id);
+      await send(from.id, note(L, "deleted"));
+      return;
+    }
+    if (command === "/stats" || command === "/setgroup" || command === "/pause" || command === "/unpause") {
+      if (!admin) { await send(from.id, note(L, "admin_only")); return; }
+      if (command === "/stats") { await send(from.id, await statsText(L)); return; }
+      if (command === "/setgroup") {
+        const [k, link] = args;
+        if (!GROUP_KEYS.includes(k as typeof GROUP_KEYS[number]) || (link && link !== "-" && !validGroupLink(link))) {
+          await send(from.id, note(L, "setgroup_usage")); return;
+        }
+        await setSetting("group_" + k, link && link !== "-" ? link : "");
+        await send(from.id, note(L, "setgroup_ok")); return;
+      }
+      const id = Number(args[0]);
+      if (!Number.isInteger(id) || id <= 0) { await send(from.id, note(L, "admin_help")); return; }
+      await sql`update poputi.users set paused = ${command === "/pause"} where id = ${id}`;
+      await send(from.id, `✅ ${command === "/pause" ? "pause" : "unpause"} ${id}`);
+      return;
+    }
+    if (command) { await send(from.id, note(L, "start") + "\n\n" + note(L, "support_hint"), ...app()); return; }
+    if (admin) { await send(from.id, note(L, "admin_help")); return; }
+
+    // Всё остальное — вопрос в поддержку: копия уходит администратору, ответ вернётся сюда.
+    if (!(deps.adminIds || []).length) { await send(from.id, note(L, "start"), ...app()); return; }
+    try { limit(from.id, "support", 10); } catch (_) { await send(from.id, note(L, "support_slow")); return; }
+    for (const a of deps.adminIds || []) {
+      const head = await send(a, `💬 ${note(L, "support_from")}: ${u.first_name}${u.username ? " @" + u.username : ""} (id ${from.id})\n${note(L, "support_how")}`);
+      const copy = await tgApi("copyMessage", { chat_id: a, from_chat_id: from.id, message_id: msg.message_id });
+      for (const m of [head, copy]) {
+        if (m?.message_id) {
+          await sql`insert into poputi.support_threads (admin_chat_id, admin_message_id, user_id)
+                    values (${a}, ${m.message_id}, ${from.id}) on conflict do nothing`;
+        }
+      }
+    }
+    await send(from.id, note(L, "support_sent"));
   }
 
   // Фоновая уборка. Вызывается раз в минуту (pg_cron → /tick) и попутно из /health.
@@ -1076,7 +1355,20 @@ export function createApp(deps: Deps) {
       await notify(Number(f.passenger_id), "rate_prompt", {}, `/rate/${f.id}`);
       await notify(Number(f.driver_id), "rate_prompt", {}, `/rate/${f.id}`);
     }
-    // 5. Фото из чатов храним 7 дней.
+    // 5. Утренняя сводка администратору (раз в день после 9:00 по Киеву).
+    const kyiv = new Date(now().toLocaleString("en-US", { timeZone: "Europe/Kyiv" }));
+    const today = `${kyiv.getFullYear()}-${kyiv.getMonth() + 1}-${kyiv.getDate()}`;
+    if (kyiv.getHours() >= 9 && (deps.adminIds || []).length && (await getSetting("digest_day")) !== today) {
+      await setSetting("digest_day", today);
+      for (const a of deps.adminIds || []) {
+        const [au] = await sql`select lang from poputi.users where id = ${a}`;
+        await send(a, await statsText(au?.lang || "uk"));
+      }
+    }
+    // 6. Переписку храним 30 дней, связи поддержки — тоже.
+    await sql`delete from poputi.messages where created_at < now() - interval '30 days'`;
+    await sql`delete from poputi.support_threads where created_at < now() - interval '30 days'`;
+    // 7. Фото из чатов храним 7 дней.
     await sql`delete from poputi.photos where kind = 'chat' and created_at < now() - interval '7 days'
               and id not in (select pickup_photo_id from poputi.bookings where pickup_photo_id is not null and status in ('pending','countered','accepted'))`;
     return { expired: expired.length, reminded: soon.length, finished: finished.length };
@@ -1121,6 +1413,7 @@ export function createApp(deps: Deps) {
       if (path.endsWith("/api") && req.method === "POST") {
         const body = await req.json();
         const tg = await checkInitData(String(body.initData || ""), deps.botToken, Math.floor(now().getTime() / 1000));
+        limit(tg.id, "api", 120); // защита от перебора: не больше 120 запросов в минуту от одного человека
         const fn = actions[String(body.action)];
         if (!fn) throw new AppError("unknown_action");
         const data = await fn(tg, body.params || {});
@@ -1153,5 +1446,6 @@ if (!Deno.env.get("POPUTI_TEST")) {
     appUrl: env("APP_URL"),
     fuelPrice: Number(env("FUEL_PRICE_UAH").replace(",", ".")) || 60,
     tomtomKey: env("TOMTOM_KEY"),
+    adminIds: env("ADMIN_IDS").split(/[\s,]+/).map(Number).filter((x) => Number.isInteger(x) && x > 0),
   }));
 }

@@ -621,9 +621,34 @@
       (trips.length ? '<h2>' + esc(t('my_trips')) + '</h2>' + trips.map((x) =>
         '<a class="card" href="#/' + (x.needsReview ? 'rate' : 'trip') + '/' + x.id + '"><div class="spread"><b>' + esc(x.as_driver ? x.from_label + ' → ' + x.to_label : x.drop_label) + '</b><span>' + fmtTime(x.depart_at) + '</span></div>' +
         '<span class="small">' + esc(x.needsReview ? t('please_rate') : t('st_' + x.status)) + ' · ' + x.price + ' ' + esc(t('uah')) + '</span></a>').join('') : '') +
+      communityBlock(me) +
+      (me.admin ? '<a class="btn ghost" href="#/admin">' + esc(t('admin_panel')) + (me.testMode ? ' · ' + esc(t('test_on_short')) : '') + '</a>' : '') +
       '<div class="btns push"><a class="btn line" href="#/places">' + esc(t('my_places')) + '</a><a class="btn line" href="#/register">' + esc(t('profile')) + '</a></div>' +
       '<p class="small center">' + ratingLine(me.rating) + '</p>');
+    ACT = Object.assign({}, linkActs);
   }
+
+  // Сообщество: группы по роли и поддержка через бота.
+  function communityBlock(me) {
+    const g = me.groups || {}, role = me.user.role;
+    const links = [['all', g.all], ['drivers', role !== 'passenger' ? g.drivers : ''], ['passengers', role !== 'driver' ? g.passengers : '']].filter((x) => x[1]);
+    return '<div class="card" style="gap:10px"><b>' + esc(t('community')) + '</b>' +
+      (links.length ? '<div class="wrap">' + links.map(([k, url]) => '<button class="chip" data-act="openLink" data-url="' + esc(url) + '">' + esc(t('group_' + k)) + '</button>').join('') + '</div>' : '') +
+      '<button class="btn small" data-act="support">' + esc(t('support_btn')) + '</button>' +
+      '<span class="small">' + esc(t('support_note')) + '</span></div>';
+  }
+  const linkActs = {
+    openLink(el) {
+      const url = el.dataset.url;
+      if (tg && tg.openTelegramLink && /^https:\/\/t\.me\//.test(url)) tg.openTelegramLink(url); else window.open(url, '_blank');
+    },
+    support() {
+      const bot = S.me && S.me.bot;
+      if (bot && tg && tg.openTelegramLink) { tg.openTelegramLink('https://t.me/' + bot); return; }
+      if (tg && tg.close) { toast(t('support_note')); setTimeout(() => tg.close(), 1500); return; }
+      toast(t('support_note'));
+    },
+  };
 
   // Регистрация и профиль: телефон из Telegram, имя, роль, машина, тема.
   const CARS = window.POPUTI_CARS || { makes: {}, colors: [] };
@@ -674,8 +699,19 @@
       '<label class="f">' + esc(t('accent')) + sel('accent', [['auto', t('accent_auto')], ['winter', t('season_winter')], ['spring', t('season_spring')], ['summer', t('season_summer')], ['autumn', t('season_autumn')]]) + '</label></div>' +
       '<label class="f">' + esc(t('language')) + sel('lang', [['uk', 'Українська'], ['ru', 'Русский']]) + '</label>' +
       (me.user.registered ? '' : '<label class="check"><input type="checkbox" data-bind-check="reg.rules"' + (r.rules ? ' checked' : '') + '>' + esc(t('rules')) + '</label>') +
-      '<button class="btn big push" data-act="save">' + esc(t('done')) + '</button>');
+      '<button class="btn big push" data-act="save">' + esc(t('done')) + '</button>' +
+      '<a class="btn link" href="#/privacy">' + esc(t('privacy')) + '</a>' +
+      (me.user.registered ? '<button class="btn link" style="color:var(--bad)" data-act="deleteMe">' + esc(t('delete_me')) + '</button>' : ''));
     ACT = {
+      async deleteMe() {
+        if (!(await ask(t('delete_me_q')))) return;
+        try {
+          await api('me.delete');
+          try { localStorage.clear(); } catch (_) {}
+          S.me = null;
+          mount('<div class="hero"><h1>' + esc(t('app_name')) + '</h1><p>' + esc(t('deleted_ok')) + '</p></div>');
+        } catch (e) { fail(e); }
+      },
       role(el) { r.role = el.dataset.v; rerender(); },
       color(el) { r.color = el.dataset.v; rerender(); },
       phone() {
@@ -880,8 +916,8 @@
               '<button class="round" data-act="cp" data-id="' + b.id + '" data-d="5" aria-label="' + esc(t('price_more')) + '">+</button><button class="btn ghost" data-act="counter" data-id="' + b.id + '">' + esc(t('offer')) + '</button></div>'
             : b.status === 'countered'
               ? '<p class="small">' + esc(t('you_offered', { p: b.counterPrice })) + '</p>'
-              : '<a class="btn" href="#/trip/' + b.id + '">' + esc(t('open_chat')) + '</a>') +
-          '<a class="btn link" href="#/trip/' + b.id + '">' + esc(t('details')) + '</a></div>';
+              : '<a class="btn" href="#/trip/' + b.id + '/driver">' + esc(t('open_chat')) + '</a>') +
+          '<a class="btn link" href="#/trip/' + b.id + '/driver">' + esc(t('details')) + '</a></div>';
       }).join('') : '<div class="empty">' + esc(t('no_requests')) + '</div>';
     }
     async function respond(el, action, extra) {
@@ -904,7 +940,7 @@
   }
 
   // Поездка: статус, торг, точка посадки и чат с офлайн-очередью.
-  async function viewTrip(id) {
+  async function viewTrip(id, as) {
     const st = { data: null, msgs: [], lastId: 0 };
     app.classList.add('full');
     mount(back('#/', t('home')) + '<div id="head"><div class="spin">' + esc(t('loading')) + '</div></div><div id="status"></div>' +
@@ -973,7 +1009,7 @@
     }
     async function load() {
       try {
-        const d = await api('booking.get', { id, after: st.lastId });
+        const d = await api('booking.get', { id, after: st.lastId, as: as || undefined });
         if (!st.data) { st.data = d; st.msgs = d.messages; drawHead(); } else {
           const changed = d.booking.status !== st.data.booking.status || (d.other.phone !== st.data.other.phone);
           st.data.booking = d.booking; st.data.other = d.other; st.data.car = d.car;
@@ -1038,10 +1074,10 @@
   }
 
   // Отзыв после поездки (обе стороны).
-  async function viewRate(id) {
+  async function viewRate(id, as) {
     mount('<div class="spin">' + esc(t('loading')) + '</div>');
     let d;
-    try { d = await api('booking.get', { id }); } catch (e) { return mountError(e); }
+    try { d = await api('booking.get', { id, as: as || undefined }); } catch (e) { return mountError(e); }
     const b = d.booking, o = d.other;
     if (b.reviewed) { toast(t('already_rated')); return go(''); }
     const r = S.draft.rate[id] || (S.draft.rate[id] = { stars: 5, tags: {}, text: '', block: false, complaint: false, ctext: '' });
@@ -1074,6 +1110,66 @@
         } catch (e) { el.disabled = false; fail(e); }
       },
     };
+  }
+
+  // Администратор: статистика, жалобы, группы, режим тестирования.
+  async function viewAdmin() {
+    if (!S.me) { try { await loadMe(); } catch (e) { return mountError(e); } }
+    if (!S.me.admin) return go('');
+    mount(back('#/') + '<h1>' + esc(t('admin_panel')) + '</h1><div id="adm"><div class="spin">' + esc(t('loading')) + '</div></div>');
+    let st, cm;
+    try { [st, cm] = await Promise.all([api('admin.stats'), api('admin.complaints')]); } catch (e) { return mountError(e); }
+    const g = S.me.groups || {};
+    const tile = (label, value, sub) => '<div class="card tile"><span class="small">' + esc(label) + '</span><b class="big">' + esc(String(value)) + '</b>' + (sub ? '<span class="small">' + esc(sub) + '</span>' : '') + '</div>';
+    const b = st.bookings, u = st.users;
+    const conv = b.d7 ? Math.round((b.done_7d / b.d7) * 100) : 0;
+    const maxH = Math.max(1, ...st.byHour);
+    const mapsPct = Math.min(100, Math.round((st.maps.today / st.maps.limit) * 100));
+    const funnel = [['f_requests', b.d7], ['f_accepted', b.accepted_7d], ['f_done', b.done_7d]];
+    const maxF = Math.max(1, b.d7);
+    app.querySelector('#adm').outerHTML =
+      '<div class="grid2">' +
+      tile(t('s_users'), u.total, t('s_users_sub', { reg: u.registered, drv: u.drivers })) +
+      tile(t('s_new'), u.new_today, t('s_7d', { n: u.new_7d })) +
+      tile(t('s_active'), u.active_24h, t('s_7d', { n: u.active_7d })) +
+      tile(t('s_rides'), st.rides.today, t('s_7d', { n: st.rides.d7 })) +
+      tile(t('s_rating'), st.rating.avg == null ? '—' : fmt1(st.rating.avg), plural(st.rating.reviews, 'reviews')) +
+      tile(t('s_complaints'), st.complaints7d, t('s_paused', { n: u.paused })) + '</div>' +
+      '<div class="card"><b>' + esc(t('s_funnel')) + '</b>' + funnel.map(([k, n]) =>
+        '<div class="bar"><span class="small">' + esc(t(k)) + '</span><span class="track"><span style="width:' + Math.round((n / maxF) * 100) + '%"></span></span><b>' + n + '</b></div>').join('') +
+      '<span class="small">' + esc(t('s_conv', { p: conv, c: b.cancelled_7d, e: b.expired_7d, d: b.declined_7d })) + '</span></div>' +
+      '<div class="card"><b>' + esc(t('s_peak')) + '</b><div class="hours" role="img" aria-label="' + esc(t('s_peak')) + '">' +
+      st.byHour.map((n, h) => '<span title="' + h + ':00 — ' + n + '"><i style="height:' + Math.round((n / maxH) * 100) + '%"></i></span>').join('') + '</div>' +
+      '<div class="spread small"><span>00</span><span>06</span><span>12</span><span>18</span><span>23</span></div></div>' +
+      '<div class="card"><b>' + esc(t('s_maps')) + '</b><div class="bar"><span class="track"><span style="width:' + mapsPct + '%"></span></span><b>' + st.maps.today + ' / ' + st.maps.limit + '</b></div></div>' +
+      '<div class="card"><b>' + esc(t('a_complaints')) + '</b>' + (cm.complaints.length ? cm.complaints.map((c) =>
+        '<div class="cmp"><div class="spread"><span><b>' + esc(c.target) + '</b> <span class="small">id ' + c.target_id + ' · ' + esc(t('a_n30', { n: c.n30 })) + '</span></span>' +
+        '<button class="btn small" data-act="' + (c.paused ? 'unpause' : 'pause') + '" data-id="' + c.target_id + '">' + esc(t(c.paused ? 'a_unpause' : 'a_pause')) + '</button></div>' +
+        '<span class="small">' + esc(t('a_from', { name: c.author })) + ' · ' + fmtTime(c.created_at) + '</span><span>' + esc(c.text || '—') + '</span></div>').join('')
+        : '<p class="small">' + esc(t('a_no_complaints')) + '</p>') + '</div>' +
+      '<div class="card"><b>' + esc(t('a_groups')) + '</b>' +
+      ['all', 'drivers', 'passengers'].map((k) => '<label class="f">' + esc(t('group_' + k)) + '<input class="in" id="g-' + k + '" placeholder="https://t.me/…" value="' + esc(g[k] || '') + '"></label>').join('') +
+      '<button class="btn" data-act="saveGroups">' + esc(t('save')) + '</button></div>' +
+      '<div class="card"><b>' + esc(t('a_test')) + '</b><span class="small">' + esc(t('a_test_note')) + '</span>' +
+      '<button class="btn ' + (S.me.testMode ? '' : 'ghost') + '" data-act="testMode">' + esc(t(S.me.testMode ? 'a_test_off' : 'a_test_on')) + '</button></div>' +
+      '<p class="small">' + esc(t('a_bot_note')) + '</p>';
+    ACT = {
+      async pause(el) { try { await api('admin.user', { userId: Number(el.dataset.id), action: 'pause' }); rerender(); } catch (e) { fail(e); } },
+      async unpause(el) { try { await api('admin.user', { userId: Number(el.dataset.id), action: 'unpause' }); rerender(); } catch (e) { fail(e); } },
+      async saveGroups(el) {
+        el.disabled = true;
+        const v = (k) => document.getElementById('g-' + k).value.trim();
+        try { await api('admin.groups', { all: v('all'), drivers: v('drivers'), passengers: v('passengers') }); await loadMe(); toast(t('saved')); } catch (e) { fail(e); }
+        el.disabled = false;
+      },
+      async testMode() { try { await api('admin.testMode', { on: !S.me.testMode }); await loadMe(); rerender(); } catch (e) { fail(e); } },
+    };
+  }
+
+  // Политика конфиденциальности: коротко и по делу.
+  function viewPrivacy() {
+    mount(back('#/register') + '<h1>' + esc(t('privacy')) + '</h1>' +
+      ['pp_what', 'pp_who', 'pp_keep', 'pp_never', 'pp_delete'].map((k) => '<div class="card"><b>' + esc(t(k + '_h')) + '</b><p class="small" style="font-size:15px">' + esc(t(k)) + '</p></div>').join(''));
   }
 
   // Мои точки.
@@ -1129,7 +1225,7 @@
   }
 
   // ───────── роутер ─────────
-  const routes = { '': viewHome, register: viewRegister, request: viewRequest, matches: viewMatches, drive: viewDrive, ride: viewRide, trip: viewTrip, rate: viewRate, places: viewPlaces, place: viewPlace };
+  const routes = { admin: viewAdmin, privacy: viewPrivacy, '': viewHome, register: viewRegister, request: viewRequest, matches: viewMatches, drive: viewDrive, ride: viewRide, trip: viewTrip, rate: viewRate, places: viewPlaces, place: viewPlace };
   let current = null;
   function go(path) { location.hash = '#/' + path; }
   function mount(html) { app.innerHTML = html; }
@@ -1148,7 +1244,7 @@
     current = r;
     if (tg && tg.BackButton) { try { if (r.name) tg.BackButton.show(); else tg.BackButton.hide(); } catch (_) {} }
     const view = routes[r.name] || viewHome;
-    if (r.name && !['register', 'place', 'places'].includes(r.name) && S.me && !S.me.user.registered) return go('register');
+    if (r.name && !['register', 'place', 'places', 'privacy'].includes(r.name) && S.me && !S.me.user.registered) return go('register');
     window.scrollTo(0, 0);
     try { await view(...r.args); } catch (e) { mountError(e); }
   }
