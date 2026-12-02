@@ -208,7 +208,8 @@
   function rawGeo() {
     return new Promise((resolve) => {
       const done = (p) => { clearTimeout(tm); resolve(p); };
-      const tm = setTimeout(() => resolve(null), 12000);
+      // 30 секунд: человеку нужно время, чтобы ответить на запрос разрешения.
+      const tm = setTimeout(() => resolve(null), 30000);
       const viaBrowser = () => {
         if (!navigator.geolocation) return done(null);
         navigator.geolocation.getCurrentPosition(
@@ -217,15 +218,24 @@
       };
       const LM = tg && tg.LocationManager;
       if (LM && typeof LM.init === 'function') {
-        LM.init(() => {
+        const ask = () => {
           if (!LM.isLocationAvailable) return viaBrowser();
-          LM.getLocation((d) => d ? done({ lat: d.latitude, lng: d.longitude, accuracy: d.horizontal_accuracy || null }) : viaBrowser());
-        });
+          // Человек раньше запретил доступ — сам Telegram больше не спросит, ведём в настройки бота.
+          if (LM.isAccessRequested && !LM.isAccessGranted) return done('denied');
+          LM.getLocation((d) => d ? done({ lat: d.latitude, lng: d.longitude, accuracy: d.horizontal_accuracy || null }) : done('denied'));
+        };
+        // init вызываем один раз: повторный вызов не отвечает, и запрос зависал.
+        if (LM.isInited) ask(); else LM.init(ask);
       } else viaBrowser();
     });
   }
   async function getGeo() {
     const p = await rawGeo();
+    if (p === 'denied') {
+      toast(t('geo_denied'));
+      try { tg.LocationManager.openSettings(); } catch (_) {}
+      return null;
+    }
     if (!p) { toast(t('geo_failed')); return null; }
     p.takenAt = Date.now();
     const last = LS.get('lastGeo', null);

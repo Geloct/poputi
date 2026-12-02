@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Проверка карты</title>
+<style>body{margin:0;font:14px system-ui,sans-serif}#log{padding:8px;background:#FFF1E0;white-space:pre-wrap}#map{position:absolute;top:120px;left:0;right:0;bottom:0}</style>
+</head>
+<body>
+<div id="log">Загрузка…</div>
+<div id="map"></div>
+<script>
+// Та же загрузка карты, что и в приложении, но с подробным журналом на экране.
+const L = (m) => { document.getElementById('log').textContent += '\n' + m; };
+const MAPLIBRE = 'https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl';
+L('WebGL: ' + (!!document.createElement('canvas').getContext('webgl') ? 'есть' : 'НЕТ'));
+const css = document.createElement('link'); css.rel = 'stylesheet'; css.href = MAPLIBRE + '.css'; document.head.appendChild(css);
+const s = document.createElement('script'); s.src = MAPLIBRE + '.js';
+s.onerror = () => L('Ошибка: библиотека карты не загрузилась (unpkg.com)');
+s.onload = () => {
+  L('Библиотека загружена, версия ' + maplibregl.getVersion());
+  try {
+    const map = new maplibregl.Map({ container: 'map', style: 'https://tiles.openfreemap.org/styles/liberty', center: [35.0462, 48.4647], zoom: 12 });
+    map.on('load', () => L('Карта загрузилась'));
+    map.on('error', (e) => L('Ошибка карты: ' + ((e && e.error && e.error.message) || e)));
+  } catch (e) { L('Исключение: ' + e.message); }
+};
+document.head.appendChild(s);
+window.addEventListener('error', (e) => L('JS: ' + e.message));
+</script>
+</body>
+</html>
