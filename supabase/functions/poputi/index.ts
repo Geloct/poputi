@@ -11,6 +11,7 @@
 //   WEBHOOK_SECRET  — любая длинная случайная строка (та же — в адресе установки вебхука)
 //   APP_URL         — адрес мини-приложения (https://…)
 //   FUEL_PRICE_UAH  — текущая цена литра бензина, грн (например 58.5)
+//   TOMTOM_KEY      — ключ TomTom: адреса, маршруты, пробки (необязательно; без него карта без маршрутов)
 // SUPABASE_DB_URL Supabase задаёт сам.
 
 import postgres from "npm:postgres@3.4.5";
@@ -82,6 +83,62 @@ export function routeKm(a: Pt, b: Pt): number {
 
 export function inCity(p: Pt): boolean {
   return distM(p, CFG.cityCenter) <= CFG.cityRadiusKm * 1000;
+}
+
+// Линия маршрута: [[lat, lng], …]. Для расчётов переводим в метры на плоскости (для города точности хватает).
+export type LL = [number, number];
+const M_LAT = 110540;
+const mLng = (lat: number) => 111320 * Math.cos((lat * Math.PI) / 180);
+
+// Упрощение линии (Дуглас — Пекер): из тысяч точек TomTom оставляем сотни, форма та же с точностью до tolM метров.
+export function simplify(pts: LL[], tolM = 8): LL[] {
+  if (pts.length <= 2) return pts.slice();
+  const k = mLng(pts[0][0]);
+  const xy = pts.map(([la, lo]) => [lo * k, la * M_LAT]);
+  const keep = new Uint8Array(pts.length);
+  keep[0] = keep[pts.length - 1] = 1;
+  const stack: [number, number][] = [[0, pts.length - 1]];
+  while (stack.length) {
+    const [i, j] = stack.pop()!;
+    const [x1, y1] = xy[i], [x2, y2] = xy[j];
+    const dx = x2 - x1, dy = y2 - y1, len2 = dx * dx + dy * dy;
+    let best = -1, bestD = 0;
+    for (let m = i + 1; m < j; m++) {
+      const [x, y] = xy[m];
+      const t = len2 ? Math.max(0, Math.min(1, ((x - x1) * dx + (y - y1) * dy) / len2)) : 0;
+      const d = Math.hypot(x - (x1 + t * dx), y - (y1 + t * dy));
+      if (d > bestD) { bestD = d; best = m; }
+    }
+    if (best > 0 && bestD > tolM) { keep[best] = 1; stack.push([i, best], [best, j]); }
+  }
+  return pts.filter((_, i) => keep[i]);
+}
+
+// Ближайшая к точке позиция на маршруте: расстояние до линии и сколько метров от начала маршрута.
+export function projectOnRoute(route: LL[], p: Pt) {
+  const k = mLng(p.lat);
+  let best = { distM: Infinity, alongM: 0, at: { lat: route[0][0], lng: route[0][1] } as Pt };
+  let along = 0;
+  for (let i = 0; i < route.length - 1; i++) {
+    const [la1, lo1] = route[i], [la2, lo2] = route[i + 1];
+    const x1 = lo1 * k, y1 = la1 * M_LAT, x2 = lo2 * k, y2 = la2 * M_LAT;
+    const dx = x2 - x1, dy = y2 - y1, len2 = dx * dx + dy * dy, seg = Math.sqrt(len2);
+    const px = p.lng * k, py = p.lat * M_LAT;
+    const t = len2 ? Math.max(0, Math.min(1, ((px - x1) * dx + (py - y1) * dy) / len2)) : 0;
+    const d = Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
+    if (d < best.distM) best = { distM: d, alongM: along + t * seg, at: { lat: la1 + t * (la2 - la1), lng: lo1 + t * (lo2 - lo1) } };
+    along += seg;
+  }
+  return { ...best, totalM: along };
+}
+
+// Пассажир «по пути», если обе его точки не дальше walkM от маршрута и посадка раньше высадки.
+export function routeMatch(route: LL[], P: Pt, D: Pt, walkM: number) {
+  if (!route || route.length < 2 || walkM <= 0) return null;
+  const a = projectOnRoute(route, P), b = projectOnRoute(route, D);
+  if (a.distM > walkM || b.distM > walkM) return null;
+  if (b.alongM - a.alongM < 300) return null; // едет в обратную сторону или слишком коротко
+  return { walkPickupM: a.distM, walkDropM: b.distM, meet: a.at, alongP: a.alongM, alongD: b.alongM, totalM: a.totalM };
 }
 
 // ───────────────────────── проверка входа через Telegram ─────────────────────────
@@ -245,6 +302,8 @@ export type Deps = {
   webhookSecret: string;
   appUrl: string;
   fuelPrice: number;
+  tomtomKey?: string;
+  fetch?: typeof fetch;
   now?: () => Date;
   sendTelegram?: (chatId: number, text: string, buttonUrl?: string, buttonText?: string) => Promise<void>;
 };
@@ -277,6 +336,84 @@ export function createApp(deps: Deps) {
     const lang = u?.lang || "uk";
     const url = deps.appUrl ? deps.appUrl + (path ? `#${path}` : "") : undefined;
     await send(userId, note(lang, key, vars), url, note(lang, "open"));
+  }
+
+  // ── карты TomTom: ключ только на сервере, кеш и ограничение частоты, чтобы уложиться в бесплатный лимит ──
+  const ttCache = new Map<string, { t: number; v: Any }>();
+  async function tt(path: string, params: Record<string, string | number | boolean>, ttlMs: number) {
+    if (!deps.tomtomKey) throw new AppError("maps_unavailable", 503);
+    const ck = path + "?" + JSON.stringify(params);
+    const hit = ttCache.get(ck);
+    if (hit && Date.now() - hit.t < ttlMs) return hit.v;
+    const qs = new URLSearchParams({ key: deps.tomtomKey });
+    for (const [k, v] of Object.entries(params)) qs.set(k, String(v));
+    let res: Response;
+    try {
+      res = await (deps.fetch ?? fetch)(`https://api.tomtom.com/${path}?${qs}`, { signal: AbortSignal.timeout(8000) });
+    } catch (_) { throw new AppError("maps_unavailable", 503); }
+    if (!res.ok) {
+      console.warn("tomtom", res.status, path.split("/").slice(0, 3).join("/"));
+      throw new AppError(res.status === 429 || res.status === 403 ? "maps_limit" : "maps_unavailable", 503);
+    }
+    const v = await res.json();
+    ttCache.set(ck, { t: Date.now(), v });
+    if (ttCache.size > 400) ttCache.delete(ttCache.keys().next().value as string);
+    return v;
+  }
+  const hits = new Map<string, number[]>();
+  function limit(userId: number, kind: string, perMin: number) {
+    const k = userId + ":" + kind, now0 = Date.now();
+    const arr = (hits.get(k) || []).filter((x) => now0 - x < 60000);
+    if (arr.length >= perMin) throw new AppError("too_fast", 429);
+    arr.push(now0); hits.set(k, arr);
+  }
+  const ttLang = (lang: string) => (lang === "ru" ? "ru-RU" : "uk-UA");
+  const r5 = (x: number) => Math.round(x * 1e5) / 1e5;
+
+  // Маршрут A→B с пробками и вариантами объезда.
+  async function planRoute(a: Pt, b: Pt, alternatives: number) {
+    const j = await tt(`routing/1/calculateRoute/${a.lat},${a.lng}:${b.lat},${b.lng}/json`, {
+      traffic: true, maxAlternatives: alternatives, routeType: "fastest", travelMode: "car",
+      sectionType: "traffic", computeTravelTimeFor: "all",
+    }, 3 * 60000);
+    return (j.routes || []).slice(0, 3).map((r: Any) => {
+      const pts: LL[] = (r.legs || []).flatMap((l: Any) => (l.points || []).map((p: Any) => [p.latitude, p.longitude] as LL));
+      const jams = (r.sections || [])
+        .filter((x: Any) => x.sectionType === "TRAFFIC" && (x.magnitudeOfDelay ?? 0) >= 1)
+        .map((x: Any) => ({
+          level: Math.min(4, Number(x.magnitudeOfDelay) || 1),
+          delayS: Number(x.delayInSeconds) || 0,
+          points: simplify(pts.slice(x.startPointIndex, x.endPointIndex + 1), 10).map(([la, lo]) => [r5(la), r5(lo)]),
+        }));
+      const sm = r.summary || {};
+      return {
+        lengthM: Number(sm.lengthInMeters) || 0,
+        timeS: Number(sm.travelTimeInSeconds) || 0,
+        delayS: Number(sm.trafficDelayInSeconds) || 0,
+        points: simplify(pts, 8).map(([la, lo]) => [r5(la), r5(lo)] as LL),
+        jams,
+      };
+    });
+  }
+
+  // Подходит ли маршрут пассажиру: пешком до линии маршрута или небольшой крюк водителя.
+  function matchRide(r: Any, P: Pt, D: Pt, slackMin = 0) {
+    const route: LL[] | null = r.route ? (typeof r.route === "string" ? JSON.parse(r.route) : r.route) : null;
+    if (route && route.length > 1 && r.walk_radius_m > 0) {
+      const m = routeMatch(route, P, D, r.walk_radius_m);
+      if (m) {
+        const toPickupMin = r.route_time_s && m.totalM
+          ? Math.round(((m.alongP / m.totalM) * r.route_time_s) / 60)
+          : Math.round(m.alongP / CFG.speedMPerMin);
+        return { mode: "walk", detourMin: 0, walkM: Math.round(m.walkPickupM), meet: m.meet, toPickupMin, km: (m.alongD - m.alongP) / 1000 };
+      }
+    }
+    const d = detour({ lat: Number(r.from_lat), lng: Number(r.from_lng) }, { lat: Number(r.to_lat), lng: Number(r.to_lng) }, P, D);
+    // Допуск на пересчёт — только если водитель вообще разрешил крюк.
+    if (d.detourMin <= r.max_detour_min + (r.max_detour_min > 0 ? slackMin : 0)) {
+      return { mode: "detour", detourMin: d.detourMin, walkM: 0, meet: P, toPickupMin: d.toPickupMin, km: d.passengerKm + d.extraKm };
+    }
+    return null;
   }
 
   // ── рейтинг и профиль ──
@@ -404,7 +541,7 @@ export function createApp(deps: Deps) {
         trips: trips.map((t: Any) => ({ ...t, needsReview: t.status === "done" && !t.reviewed })),
         rides,
         rating: await ratingOf(tg.id),
-        config: { fuelPrice: deps.fuelPrice, litersPerKm: CFG.litersPerKm, roadFactor: CFG.roadFactor, minPrice: CFG.minPrice, center: CFG.cityCenter },
+        config: { maps: !!deps.tomtomKey, fuelPrice: deps.fuelPrice, litersPerKm: CFG.litersPerKm, roadFactor: CFG.roadFactor, minPrice: CFG.minPrice, center: CFG.cityCenter },
       };
     },
 
@@ -482,6 +619,49 @@ export function createApp(deps: Deps) {
       return { dataUrl: toDataUrl(ph.mime, new Uint8Array(ph.data)) };
     },
 
+    // Подсказки адресов при вводе (только Днепр и окрестности).
+    async "geo.search"(tg, p) {
+      const q = str(p.q, 80);
+      if (q.length < 3) return { results: [] };
+      limit(tg.id, "search", 40);
+      const [u] = await sql`select lang from poputi.users where id = ${tg.id}`;
+      const c = CFG.cityCenter;
+      const j = await tt(`search/2/search/${encodeURIComponent(q)}.json`, {
+        typeahead: true, limit: 6, countrySet: "UA", lat: c.lat, lon: c.lng, radius: CFG.cityRadiusKm * 1000, language: ttLang(u?.lang),
+      }, 10 * 60000);
+      const results = (j.results || []).map((x: Any) => {
+        const a = x.address || {};
+        const lat = Number(x.position?.lat), lng = Number(x.position?.lon);
+        const name = x.poi?.name || a.streetNameAndNumber || a.streetName || a.municipalitySubdivision || a.freeformAddress || "";
+        const area = [a.streetNameAndNumber && x.poi?.name ? a.streetNameAndNumber : "", a.municipalitySubdivision || a.municipality || ""].filter(Boolean).join(", ");
+        return { label: name, address: area, lat, lng };
+      }).filter((x: Any) => Number.isFinite(x.lat) && inCity(x));
+      return { results };
+    },
+
+    // Адрес под точкой на карте или геолокацией.
+    async "geo.reverse"(tg, p) {
+      const at = pt(p);
+      limit(tg.id, "reverse", 30);
+      const [u] = await sql`select lang from poputi.users where id = ${tg.id}`;
+      const j = await tt(`search/2/reverseGeocode/${at.lat.toFixed(5)},${at.lng.toFixed(5)}.json`, { radius: 100, language: ttLang(u?.lang) }, 60 * 60000);
+      const a = j.addresses?.[0]?.address || {};
+      return {
+        label: a.streetNameAndNumber || a.streetName || a.municipalitySubdivision || a.freeformAddress || "",
+        address: [a.municipalitySubdivision, a.municipality].filter(Boolean).join(", "),
+      };
+    },
+
+    // Маршрут заранее, как в такси: линия, расстояние, время, пробки и варианты объезда.
+    async "route.plan"(tg, p) {
+      const a = pt(p.from), b = pt(p.to);
+      if (distM(a, b) < 300) throw new AppError("too_short");
+      limit(tg.id, "route", 20);
+      const routes = await planRoute(a, b, p.alternatives ? 2 : 0);
+      if (!routes.length) throw new AppError("no_route");
+      return { routes: routes.map((r: Any) => ({ ...r, cap: priceCap(r.lengthM / 1000, deps.fuelPrice) })) };
+    },
+
     // Водитель публикует маршрут.
     async "ride.create"(tg, p) {
       const u = await getUser(tg.id);
@@ -495,9 +675,16 @@ export function createApp(deps: Deps) {
       if (departAt.getTime() < t - 10 * 60000 || departAt.getTime() > t + 24 * 3600000) throw new AppError("bad_time");
       const seats = Math.round(num(p.seats));
       if (seats < 1 || seats > car.seats) throw new AppError("bad_seats");
-      const cap = priceCap(routeKm(a, b), deps.fuelPrice);
+      // Если подключён TomTom и водитель выбрал вариант — сохраняем настоящую линию маршрута.
+      let route: Any = null;
+      if (deps.tomtomKey && p.routeIndex != null) {
+        const routes = await planRoute(a, b, 2);
+        route = routes[Math.max(0, Math.min(routes.length - 1, Math.round(num(p.routeIndex))))] || null;
+      }
+      const cap = priceCap(route ? route.lengthM / 1000 : routeKm(a, b), deps.fuelPrice);
       const price = Math.round(num(p.price));
       if (price < CFG.minPrice || price > cap) throw new AppError("price_over_cap");
+      const walkRadius = Math.min(1500, Math.max(0, Math.round(num(p.walkRadiusM ?? 500))));
       const maxDetour = Math.min(30, Math.max(0, Math.round(num(p.maxDetourMin ?? 5))));
       const minRating = p.minPassengerRating == null || p.minPassengerRating === "" ? null : Math.min(5, Math.max(0, num(p.minPassengerRating)));
       const maxLuggage = luggage(p.maxLuggage ?? 2);
@@ -506,9 +693,11 @@ export function createApp(deps: Deps) {
       if (n >= 3) throw new AppError("too_many_rides");
       const [r] = await sql`
         insert into poputi.rides (driver_id, from_lat, from_lng, from_label, to_lat, to_lng, to_label, depart_at,
-          seats_total, seats_left, price, max_detour_min, min_passenger_rating, max_luggage)
+          seats_total, seats_left, price, max_detour_min, min_passenger_rating, max_luggage,
+          route, route_len_m, route_time_s, walk_radius_m)
         values (${tg.id}, ${a.lat}, ${a.lng}, ${str(p.from.label, 80) || "—"}, ${b.lat}, ${b.lng}, ${str(p.to.label, 80) || "—"},
-          ${departAt}, ${seats}, ${seats}, ${price}, ${maxDetour}, ${minRating}, ${maxLuggage})
+          ${departAt}, ${seats}, ${seats}, ${price}, ${maxDetour}, ${minRating}, ${maxLuggage},
+          ${route ? sql.json(route.points) : null}, ${route ? route.lengthM : null}, ${route ? route.timeS : null}, ${route ? walkRadius : 0})
         returning id`;
       return { id: r.id, cap };
     },
@@ -526,6 +715,7 @@ export function createApp(deps: Deps) {
         bookings.push({
           id: b.id, status: b.status, price: b.price, counterPrice: b.counter_price, detourMin: b.detour_min,
           pickupNote: b.pickup_note, hasPhoto: !!b.pickup_photo_id, dropLabel: b.drop_label, pickupEta: b.pickup_eta, luggage: b.luggage,
+          walkM: b.walk_m, meet: b.meet_lat != null ? { lat: Number(b.meet_lat), lng: Number(b.meet_lng) } : null,
           passenger: { ...publicUser({ id: b.passenger_id, first_name: b.first_name }), ...(await ratingOf(Number(b.passenger_id))) },
         });
       }
@@ -533,6 +723,8 @@ export function createApp(deps: Deps) {
         ride: {
           id: r.id, fromLabel: r.from_label, toLabel: r.to_label, departAt: r.depart_at, seatsLeft: r.seats_left,
           seatsTotal: r.seats_total, price: r.price, status: r.status, minPassengerRating: r.min_passenger_rating, maxLuggage: r.max_luggage,
+          route: r.route ?? null, routeLenM: r.route_len_m, routeTimeS: r.route_time_s, walkRadiusM: r.walk_radius_m,
+          from: { lat: Number(r.from_lat), lng: Number(r.from_lng) }, to: { lat: Number(r.to_lat), lng: Number(r.to_lng) },
         },
         bookings,
         hiddenLowRating: 0,
@@ -571,14 +763,15 @@ export function createApp(deps: Deps) {
       const myRating = await ratingOf(tg.id);
       const out = [];
       for (const r of rides) {
-        const d = detour({ lat: Number(r.from_lat), lng: Number(r.from_lng) }, { lat: Number(r.to_lat), lng: Number(r.to_lng) }, P, D);
-        if (d.detourMin > r.max_detour_min) continue;
+        const d = matchRide(r, P, D);
+        if (!d) continue;
         const pickupAt = new Date(new Date(r.depart_at).getTime() + d.toPickupMin * 60000);
         const diffMin = (pickupAt.getTime() - at.getTime()) / 60000;
         if (diffMin < -CFG.searchBeforeMin || diffMin > CFG.searchAfterMin) continue;
         if (r.min_passenger_rating != null && !myRating.isNew && (myRating.rating ?? 0) < Number(r.min_passenger_rating)) continue;
-        const cap = priceCap(d.passengerKm + d.extraKm, deps.fuelPrice);
+        const cap = priceCap(d.km, deps.fuelPrice);
         out.push({
+          mode: d.mode, walkM: d.walkM,
           rideId: r.id,
           driver: { ...publicUser({ id: r.driver_id, first_name: r.first_name }), ...(await ratingOf(Number(r.driver_id))) },
           car: r.make_model ? { makeModel: r.make_model, color: r.color } : null,
@@ -605,15 +798,15 @@ export function createApp(deps: Deps) {
       const [drv] = await sql`select paused from poputi.users where id = ${r.driver_id}`;
       if (drv?.paused) throw new AppError("ride_unavailable");
       const P = pt(p.pickup), D = pt(p.drop);
-      const d = detour({ lat: Number(r.from_lat), lng: Number(r.from_lng) }, { lat: Number(r.to_lat), lng: Number(r.to_lng) }, P, D);
-      if (d.detourMin > r.max_detour_min + 2) throw new AppError("not_on_route");
+      const d = matchRide(r, P, D, 2);
+      if (!d) throw new AppError("not_on_route");
       const bag = luggage(p.luggage ?? 0);
       if (bag > r.max_luggage) throw new AppError("luggage_no_room");
       const myRating = await ratingOf(tg.id);
       if (r.min_passenger_rating != null && !myRating.isNew && (myRating.rating ?? 0) < Number(r.min_passenger_rating)) {
         throw new AppError("ride_unavailable");
       }
-      const cap = priceCap(d.passengerKm + d.extraKm, deps.fuelPrice);
+      const cap = priceCap(d.km, deps.fuelPrice);
       const price = Math.round(num(p.price));
       if (price < CFG.minPrice || price > cap) throw new AppError("price_over_cap");
       let photoId: string | null = null;
@@ -627,9 +820,10 @@ export function createApp(deps: Deps) {
       try {
         [b] = await sql`
           insert into poputi.bookings (ride_id, passenger_id, pickup_lat, pickup_lng, pickup_note, pickup_photo_id,
-            drop_lat, drop_lng, drop_label, price, detour_min, pickup_eta, luggage)
+            drop_lat, drop_lng, drop_label, price, detour_min, pickup_eta, luggage, meet_lat, meet_lng, walk_m)
           values (${r.id}, ${tg.id}, ${P.lat}, ${P.lng}, ${str(p.pickup.note, 200)}, ${photoId},
-            ${D.lat}, ${D.lng}, ${str(p.drop.label, 80) || "—"}, ${price}, ${d.detourMin}, ${pickupEta}, ${bag})
+            ${D.lat}, ${D.lng}, ${str(p.drop.label, 80) || "—"}, ${price}, ${d.detourMin}, ${pickupEta}, ${bag},
+            ${d.meet.lat}, ${d.meet.lng}, ${d.walkM})
           returning id`;
       } catch (e) {
         if (String((e as Error).message).includes("bookings_one_active")) throw new AppError("already_requested");
@@ -720,6 +914,7 @@ export function createApp(deps: Deps) {
           fromLabel: b.from_label, toLabel: b.to_label, dropLabel: b.drop_label, departAt: b.depart_at, pickupEta: b.pickup_eta,
           pickup: { lat: Number(b.pickup_lat), lng: Number(b.pickup_lng), note: b.pickup_note, photoId: b.pickup_photo_id },
           luggage: b.luggage,
+          walkM: b.walk_m, meet: b.meet_lat != null ? { lat: Number(b.meet_lat), lng: Number(b.meet_lng) } : null,
           reviewed: !!rev,
         },
         other: {
@@ -949,7 +1144,7 @@ if (!Deno.env.get("POPUTI_TEST")) {
   const env = (k: string) => (Deno.env.get(k) ?? "").trim();
   const sql = postgres(env("SUPABASE_DB_URL"), { prepare: false, max: 3 });
   console.log("secrets set:", JSON.stringify({
-    BOT_TOKEN: !!env("BOT_TOKEN"), WEBHOOK_SECRET: !!env("WEBHOOK_SECRET"), APP_URL: !!env("APP_URL"), FUEL_PRICE_UAH: env("FUEL_PRICE_UAH") || "(нет, взято 60)",
+    BOT_TOKEN: !!env("BOT_TOKEN"), WEBHOOK_SECRET: !!env("WEBHOOK_SECRET"), TOMTOM_KEY: !!env("TOMTOM_KEY"), APP_URL: !!env("APP_URL"), FUEL_PRICE_UAH: env("FUEL_PRICE_UAH") || "(нет, взято 60)",
   }));
   Deno.serve(createApp({
     sql,
@@ -957,5 +1152,6 @@ if (!Deno.env.get("POPUTI_TEST")) {
     webhookSecret: env("WEBHOOK_SECRET"),
     appUrl: env("APP_URL"),
     fuelPrice: Number(env("FUEL_PRICE_UAH").replace(",", ".")) || 60,
+    tomtomKey: env("TOMTOM_KEY"),
   }));
 }

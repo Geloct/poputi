@@ -330,28 +330,142 @@
     });
   }
 
+  // ───────── карта сверху экрана, как в такси: точки, маршрут, пробки, варианты ─────────
+  const ROUTE_COLORS = ['accent', '#7B5EA7', '#00897B'];
+  const routeColor = (i) => (ROUTE_COLORS[i] === 'accent' ? getComputedStyle(document.body).getPropertyValue('--accent').trim() : ROUTE_COLORS[i] || '#8A97A3');
+  const TM = { map: null, ready: false, data: null };
+  function showTopMap(data) {
+    const box = document.getElementById('topmap');
+    box.hidden = false;
+    // Те же точки и маршруты — карту не трогаем, чтобы не сбивать масштаб, который человек выставил сам.
+    const key = JSON.stringify([(data.points || []).map((p) => [p.lat, p.lng, p.kind]), (data.routes || []).map((r) => r.points.length + ':' + (r.lengthM || 0)), data.selected || 0]);
+    if (TM.map && TM.key === key) { TM.map.resize(); return; }
+    TM.key = key;
+    TM.data = data;
+    loadMapLib().then(() => {
+      if (!TM.map) {
+        TM.map = new window.maplibregl.Map({ container: 'tmap', style: MAP_STYLE, center: [CITY.lng, CITY.lat], zoom: 11, attributionControl: { compact: true } });
+        TM.map.on('load', () => { TM.ready = true; drawTopMap(); });
+      } else { TM.map.resize(); if (TM.ready) drawTopMap(); }
+    }).catch(() => { box.hidden = true; });
+  }
+  function hideTopMap() { const b = document.getElementById('topmap'); if (b) b.hidden = true; }
+  function drawTopMap() {
+    const m = TM.map, d = TM.data || {};
+    if (!m || !TM.ready) return;
+    const line = (pts, props) => ({ type: 'Feature', properties: props, geometry: { type: 'LineString', coordinates: pts.map(([la, lo]) => [lo, la]) } });
+    const fc = (features) => ({ type: 'FeatureCollection', features });
+    const sel = d.selected || 0;
+    const routes = (d.routes || []).map((r, i) => line(r.points, { sel: i === sel ? 1 : 0, color: routeColor(i) }))
+      .sort((a, b) => a.properties.sel - b.properties.sel);
+    const jams = (((d.routes || [])[sel] || {}).jams || []).map((j) => line(j.points, { level: j.level }));
+    const pts = (d.points || []).filter(hasPt).map((p) => ({ type: 'Feature', properties: { kind: p.kind }, geometry: { type: 'Point', coordinates: [p.lng, p.lat] } }));
+    const put = (id, data) => { if (m.getSource(id)) m.getSource(id).setData(data); else m.addSource(id, { type: 'geojson', data }); };
+    put('routes', fc(routes)); put('jams', fc(jams)); put('pts', fc(pts));
+    if (!m.getLayer('routes')) {
+      m.addLayer({ id: 'routes', type: 'line', source: 'routes', layout: { 'line-cap': 'round', 'line-join': 'round' },
+        paint: { 'line-color': ['get', 'color'], 'line-width': ['case', ['==', ['get', 'sel'], 1], 7, 4], 'line-opacity': ['case', ['==', ['get', 'sel'], 1], 1, 0.55] } });
+      m.addLayer({ id: 'jams', type: 'line', source: 'jams', layout: { 'line-cap': 'round' },
+        paint: { 'line-color': ['match', ['get', 'level'], 1, '#F2C200', 2, '#EF7C00', '#C62828'], 'line-width': 7 } });
+      m.addLayer({ id: 'pts', type: 'circle', source: 'pts',
+        paint: { 'circle-radius': 8, 'circle-stroke-width': 3, 'circle-stroke-color': '#FFFFFF',
+          'circle-color': ['match', ['get', 'kind'], 'a', '#2E7D32', 'b', '#C62828', 'meet', '#1E5FA8', '#6B7785'] } });
+    }
+    const all = [].concat(...(d.routes || []).map((r) => r.points.map(([la, lo]) => [lo, la])), pts.map((f) => f.geometry.coordinates));
+    if (all.length > 1) {
+      const lngs = all.map((c) => c[0]), lats = all.map((c) => c[1]);
+      m.fitBounds([[Math.min(...lngs), Math.min(...lats)], [Math.max(...lngs), Math.max(...lats)]], { padding: 36, maxZoom: 16, duration: 0 });
+    } else if (all.length === 1) m.jumpTo({ center: all[0], zoom: 15 });
+  }
+  // Маршрут A→B для экрана (с кешем по координатам, чтобы не тратить лимит при каждом нажатии).
+  async function ensureRoute(d, a, b, alternatives) {
+    if (!mapsOn() || !hasPt(a) || !hasPt(b)) { d.routes = null; d.routeKey = null; return; }
+    const key = [a.lat, a.lng, b.lat, b.lng, alternatives].map((x) => (typeof x === 'number' ? x.toFixed(5) : x)).join(':');
+    if (d.routeKey === key) return;
+    d.routeKey = key; d.routes = null; d.routeErr = null; d.routeIndex = 0;
+    try { d.routes = (await api('route.plan', { from: a, to: b, alternatives })).routes; } catch (e) { d.routeErr = e.code || 'server'; }
+    rerender();
+  }
+  const fmtKm = (m) => (m / 1000).toFixed(1).replace('.', ',');
+  function routeLine(r) {
+    return t('route_summary', { km: fmtKm(r.lengthM), min: Math.max(1, Math.round(r.timeS / 60)) }) +
+      (r.delayS >= 60 ? ' · ' + t('traffic_delay', { min: Math.round(r.delayS / 60) }) : ' · ' + t('no_jams'));
+  }
+  function routeBlock(d, choose) {
+    if (!mapsOn()) return '';
+    if (d.routeErr) return '<p class="small">' + esc(errText({ code: d.routeErr })) + '</p>';
+    if (!d.routes) return d.routeKey ? '<p class="small">' + esc(t('route_loading')) + '</p>' : '';
+    if (!choose) return '<div class="card soft" style="gap:4px"><b>' + esc(t('your_trip')) + '</b><span class="small">' + esc(routeLine(d.routes[0])) + '</span></div>';
+    return '<div style="display:flex;flex-direction:column;gap:8px"><b style="font-size:14px">' + esc(t('choose_route')) + '</b>' +
+      d.routes.map((r, i) => '<button class="card routeopt" data-act="pickRoute" data-i="' + i + '" aria-pressed="' + ((d.routeIndex || 0) === i) + '">' +
+        '<span class="row"><span class="swatch" style="background:' + routeColor(i) + ';width:18px;height:6px;border-radius:3px"></span><b>' + esc(t('route_n', { n: i + 1 })) + '</b></span>' +
+        '<span class="small">' + esc(routeLine(r)) + '</span></button>').join('') +
+      '<p class="small">' + esc(t('jam_legend')) + '</p></div>';
+  }
+
   // ───────── поле «точка»: мои точки / карта / гео / фото ─────────
+  const mapsOn = () => !!(S.me && S.me.config && S.me.config.maps);
   function pointField(path, label, opts) {
     opts = opts || {};
     const p = get(path) || {};
     const chosen = hasPt(p);
+    const sugId = 'sug-' + path.replace(/\W/g, '-');
     return '<div class="card">' +
       '<div style="font-size:14px;font-weight:600">' + esc(label) + '</div>' +
+      '<div class="geo"><input class="in" data-geo="' + path + '" autocomplete="off" aria-label="' + esc(label) + '" placeholder="' + esc(mapsOn() ? t('addr_ph') : t('point_name')) + '" value="' + esc(p.label || '') + '">' +
+      '<div class="sug" id="' + sugId + '" role="listbox"></div></div>' +
       (chosen
         ? '<div class="row"><div class="thumb">' + (p.photo || p.photoId
           ? '<img alt="" ' + (p.photo ? 'src="' + p.photo + '"' : 'hidden data-photo="' + esc(p.photoId) + '"') + '>'
           : pinIcon()) + '</div><div style="display:flex;flex-direction:column;gap:2px;min-width:0"><b>' + esc(p.label || t('point_on_map')) + '</b>' +
-          (p.note ? '<span class="small">' + esc(p.note) + '</span>' : '') +
+          (p.address ? '<span class="small">' + esc(p.address) + '</span>' : '') +
+          (p.note && !opts.note ? '<span class="small">' + esc(p.note) + '</span>' : '') +
           (p.suspicious ? '<span class="small" style="color:var(--bad-ink)">' + esc(t('geo_suspicious')) + '</span>' : '') + '</div></div>'
-        : '<p class="small">' + esc(t('point_choose')) + '</p>') +
+        : '<p class="small">' + esc(t(mapsOn() ? 'point_choose_maps' : 'point_choose')) + '</p>') +
       '<div class="btns">' +
       '<button class="btn small" data-act="pt-places" data-path="' + path + '">' + esc(t('my_places')) + '</button>' +
       '<button class="btn small" data-act="pt-map" data-path="' + path + '">' + esc(t('on_map')) + '</button>' +
       '<button class="btn small" data-act="pt-geo" data-path="' + path + '">' + esc(t('geo_now')) + '</button></div>' +
-      (opts.label ? '<input class="in" aria-label="' + esc(t('point_name')) + '" placeholder="' + esc(t('point_name')) + '" data-bind="' + path + '.label" value="' + esc(p.label || '') + '">' : '') +
       (opts.note ? '<textarea class="in" rows="2" aria-label="' + esc(t('pickup_note')) + '" placeholder="' + esc(t('pickup_note_ph')) + '" data-bind="' + path + '.note">' + esc(p.note || '') + '</textarea>' +
         '<button class="btn small" data-act="pt-photo" data-path="' + path + '">' + esc(p.photo || p.photoId ? t('photo_change') : t('photo_add')) + '</button>' : '') +
       '</div>';
+  }
+  // Подсказки адресов: ждём паузу в наборе, чтобы не тратить лимит TomTom на каждую букву.
+  const sugState = {};
+  let sugTimer = null;
+  function onGeoInput(el) {
+    const path = el.dataset.geo;
+    const cur = get(path) || {};
+    // Своё название не затираем адресом. Меняем тот же объект, чтобы экран видел актуальные данные.
+    if (get(path)) { cur.label = el.value; cur.autoLabel = false; } else set(path, { label: el.value, autoLabel: false });
+    if (!mapsOn()) return;
+    clearTimeout(sugTimer);
+    const box = document.getElementById('sug-' + path.replace(/\W/g, '-'));
+    const q = el.value.trim();
+    if (q.length < 3) { if (box) box.innerHTML = ''; return; }
+    sugTimer = setTimeout(async () => {
+      try {
+        const r = await api('geo.search', { q });
+        sugState[path] = r.results;
+        if (!box || !box.isConnected) return;
+        box.innerHTML = r.results.length
+          ? r.results.map((x, i) => '<button class="sugi" role="option" data-act="sug" data-path="' + path + '" data-i="' + i + '"><b>' + esc(x.label) + '</b><span class="small">' + esc(x.address) + '</span></button>').join('')
+          : '<p class="small" style="padding:8px 12px">' + esc(t('addr_none')) + '</p>';
+      } catch (e) { if (box && box.isConnected) box.innerHTML = '<p class="small" style="padding:8px 12px">' + esc(errText(e)) + '</p>'; }
+    }, 450);
+  }
+  // Адрес под точкой, выбранной на карте или по геолокации.
+  async function reverseFill(path) {
+    if (!mapsOn()) return;
+    const p = get(path);
+    if (!hasPt(p)) return;
+    try {
+      const r = await api('geo.reverse', { lat: p.lat, lng: p.lng });
+      const now = get(path);
+      if (!now || now.lat !== p.lat || now.lng !== p.lng) return; // точку уже сменили
+      set(path, Object.assign({}, now, { label: now.label && !now.autoLabel ? now.label : r.label, address: r.address, autoLabel: !(now.label && !now.autoLabel) }));
+      rerender();
+    } catch (_) { /* без адреса тоже можно ехать */ }
   }
   const pinIcon = () => '<svg viewBox="0 0 24 24" width="26" height="26" aria-hidden="true"><path d="M12 21s-7-7-7-12a7 7 0 0 1 14 0c0 5-7 12-7 12z" fill="none" stroke="var(--accent)" stroke-width="1.8"/><circle cx="12" cy="9" r="2.5" fill="var(--accent)"/></svg>';
 
@@ -368,7 +482,7 @@
         const b = e.target.closest('[data-i]'); if (!b) return;
         const p = places[Number(b.dataset.i)];
         set(path, { lat: p.lat, lng: p.lng, label: p.title, note: p.note, placeId: p.id, photoId: p.photo_id });
-        sh.close(); rerender();
+        sh.close(); rerender(); reverseFill(path);
       });
     },
     async 'pt-map'(el) {
@@ -376,15 +490,25 @@
       const cur = get(path) || {};
       const r = await openMap({ center: hasPt(cur) ? cur : null });
       if (!r) return;
-      set(path, Object.assign({}, cur, r, { placeId: null, suspicious: false, label: cur.placeId ? '' : cur.label }));
-      rerender();
+      const keep = !!(cur.label && !cur.autoLabel && !cur.placeId); // название, введённое человеком, оставляем
+      set(path, Object.assign({}, cur, r, { placeId: null, suspicious: false, address: '', label: keep ? cur.label : '', autoLabel: !keep }));
+      rerender(); reverseFill(path);
     },
     async 'pt-geo'(el) {
       const path = el.dataset.path;
       const g = await getGeo();
       if (!g) return;
       const cur = get(path) || {};
-      set(path, Object.assign({}, cur, { lat: g.lat, lng: g.lng, placeId: null, suspicious: g.suspicious, label: cur.placeId ? '' : cur.label }));
+      const keep = !!(cur.label && !cur.autoLabel && !cur.placeId);
+      set(path, Object.assign({}, cur, { lat: g.lat, lng: g.lng, placeId: null, suspicious: g.suspicious, address: '', label: keep ? cur.label : '', autoLabel: !keep }));
+      rerender(); reverseFill(path);
+    },
+    sug(el) {
+      const path = el.dataset.path;
+      const x = (sugState[path] || [])[Number(el.dataset.i)];
+      if (!x) return;
+      const cur = get(path) || {};
+      set(path, Object.assign({}, cur, { lat: x.lat, lng: x.lng, label: x.label, address: x.address, placeId: null, suspicious: false, autoLabel: false }));
       rerender();
     },
     async 'pt-photo'(el) {
@@ -592,18 +716,21 @@
   async function viewRequest() {
     if (!S.me) { try { await loadMe(); } catch (e) { return mountError(e); } }
     const d = S.draft.request;
-    const cap = hasPt(d.pickup) && hasPt(d.drop) ? priceCap(d.pickup, d.drop) : 0;
+    ensureRoute(d, d.pickup, d.drop, false);
+    const cap = d.routes && d.routes[0] ? d.routes[0].cap : hasPt(d.pickup) && hasPt(d.drop) ? priceCap(d.pickup, d.drop) : 0;
     if (d.price == null) d.price = 50;
     if (cap && d.price > cap) d.price = cap;
     mount(back('#/') + '<h1>' + esc(t('where_to')) + '</h1>' +
       pointField('request.pickup', t('pickup'), { note: true }) +
       pointField('request.drop', t('dropoff'), { label: true }) +
+      routeBlock(d, false) +
       whenField('request') +
       luggageField('request', 'luggage', 'luggage', 'lug_') +
       '<div data-cap="' + (cap || 1000) + '">' + stepper('request.price', cap) + '</div>' +
       '<div class="warn">' + esc(t('alarm_hint')) + '</div>' +
       '<button class="btn big push" data-act="find">' + esc(t('find_car')) + '</button>');
     hydratePhotos();
+    showTopMap({ points: [Object.assign({ kind: 'a' }, d.pickup), Object.assign({ kind: 'b' }, d.drop)], routes: d.routes ? [d.routes[0]] : [] });
     ACT = Object.assign({}, pointActs, commonActs, formActs, {
       find() {
         if (!hasPt(d.pickup)) return toast(t('need_pickup'));
@@ -639,7 +766,7 @@
         const mine = q.price;
         return '<div class="card"><div class="spread"><span class="title">' + esc(r.driver.name) + '</span><span class="price">' + r.price + ' ' + esc(t('uah')) + '</span></div>' +
           '<div style="font-size:14px">' + ratingLine(r.driver) + (r.car ? ' · ' + esc(carText(r.car)) : '') + '</div>' +
-          '<div class="small">' + esc(t('pickup_at', { time: fmtTime(r.pickupAt) })) + ' · ' + esc(t('detour_min', { n: r.detourMin })) + ' · ' + esc(t('seats_left', { n: r.seatsLeft })) +
+          '<div class="small">' + esc(t('pickup_at', { time: fmtTime(r.pickupAt) })) + ' · ' + esc(r.mode === 'walk' ? t('walk_to_route', { m: r.walkM }) : t('detour_min', { n: r.detourMin })) + ' · ' + esc(t('seats_left', { n: r.seatsLeft })) +
           ' · ' + esc(t('trunk_short', { x: t('trunk_' + (r.maxLuggage == null ? 2 : r.maxLuggage)).toLowerCase() })) + '</div>' +
           tagsLine(r.driver) +
           (mine >= r.price
@@ -681,22 +808,29 @@
     if (!d.seats) d.seats = String(Math.min(2, car.seats));
     if (d.detour == null) d.detour = '5';
     if (d.minRating == null) d.minRating = '4';
-    const cap = hasPt(d.from) && hasPt(d.to) ? priceCap(d.from, d.to) : 0;
+    ensureRoute(d, d.from, d.to, true);
+    if (d.walk == null) d.walk = '500';
+    const chosen = d.routes && d.routes[d.routeIndex || 0];
+    const cap = chosen ? chosen.cap : hasPt(d.from) && hasPt(d.to) ? priceCap(d.from, d.to) : 0;
     if (d.price == null) d.price = 50;
     if (cap && d.price > cap) d.price = cap;
     const sel = (k, opts) => '<select class="in" data-bind="drive.' + k + '">' + opts.map(([v, l]) => '<option value="' + v + '"' + (String(d[k]) === String(v) ? ' selected' : '') + '>' + esc(l) + '</option>').join('') + '</select>';
     mount(back('#/') + '<h1>' + esc(t('where_you_go')) + '</h1><p class="sub">' + esc(carText(car) + ' · ' + car.plate) + '</p>' +
       pointField('drive.from', t('from'), { label: true }) +
       pointField('drive.to', t('to'), { label: true }) +
+      routeBlock(d, true) +
       whenField('drive') +
       '<div class="grid2"><label class="f">' + esc(t('free_seats')) + sel('seats', Array.from({ length: car.seats }, (_, i) => [i + 1, i + 1])) + '</label>' +
       '<label class="f">' + esc(t('max_detour')) + sel('detour', [[0, '0'], [3, '3'], [5, '5'], [10, '10'], [15, '15']]) + '</label>' +
+      (mapsOn() ? '<label class="f">' + esc(t('walk_radius')) + sel('walk', [[0, '0'], [300, '300'], [500, '500'], [800, '800'], [1000, '1000']]) + '</label>' : '') +
       '<label class="f">' + esc(t('min_pass_rating')) + sel('minRating', [['4', '4,0'], ['4.5', '4,5'], ['', t('any')]]) + '</label></div>' +
       luggageField('drive', 'trunk', 'trunk', 'trunk_') +
       '<p class="small">' + esc(t('newbies_note')) + '</p>' +
       '<div data-cap="' + (cap || 1000) + '">' + stepper('drive.price', cap) + '</div>' +
       '<button class="btn big push" data-act="publish">' + esc(t('publish')) + '</button>');
+    showTopMap({ points: [Object.assign({ kind: 'a' }, d.from), Object.assign({ kind: 'b' }, d.to)], routes: d.routes || [], selected: d.routeIndex || 0 });
     ACT = Object.assign({}, pointActs, commonActs, formActs, {
+      pickRoute(el) { d.routeIndex = Number(el.dataset.i); rerender(); },
       async publish(el) {
         if (!hasPt(d.from) || !hasPt(d.to)) return toast(t('need_route'));
         const at = whenDate(d);
@@ -707,6 +841,7 @@
             to: { lat: d.to.lat, lng: d.to.lng, label: d.to.label || t('point_on_map') },
             departAt: at.getTime(), seats: Number(d.seats), maxDetourMin: Number(d.detour),
             minPassengerRating: d.minRating === '' ? null : Number(d.minRating), price: d.price, maxLuggage: d.trunk,
+            routeIndex: d.routes ? d.routeIndex || 0 : undefined, walkRadiusM: Number(d.walk),
           });
           haptic(); go('ride/' + r.id);
         } catch (e) { el.disabled = false; fail(e); }
@@ -720,7 +855,12 @@
     mount(back('#/', t('home')) + '<h1>' + esc(t('requests_on_way')) + '</h1><p class="sub" id="sub"></p><div class="list" id="list"><div class="spin">' + esc(t('loading')) + '</div></div>' +
       '<button class="btn danger push" data-act="cancelRide">' + esc(t('cancel_ride')) + '</button>');
     async function load(force) {
-      try { st.data = await api('ride.get', { id }); draw(force === true); } catch (e) { if (!st.data) app.querySelector('#list').innerHTML = '<div class="warn">' + esc(errText(e)) + '</div>'; }
+      try {
+        st.data = await api('ride.get', { id }); draw(force === true);
+        const rd = st.data.ride;
+        showTopMap({ routes: rd.route ? [{ points: rd.route, jams: [] }] : [],
+          points: [Object.assign({ kind: 'a' }, rd.from), Object.assign({ kind: 'b' }, rd.to)].concat(st.data.bookings.filter((b) => b.meet).map((b) => Object.assign({ kind: 'meet' }, b.meet))) });
+      } catch (e) { if (!st.data) app.querySelector('#list').innerHTML = '<div class="warn">' + esc(errText(e)) + '</div>'; }
     }
     function draw(force) {
       const { ride, bookings } = st.data;
@@ -731,7 +871,7 @@
         const p = b.passenger;
         const cp = st.counter[b.id] || b.price;
         return '<div class="card"><div class="spread"><span class="title">' + esc(p.name) + '</span><span class="price">' + b.price + ' ' + esc(t('uah')) + '</span></div>' +
-          '<div style="font-size:14px">' + ratingLine(p) + ' · ' + esc(t('detour_min', { n: b.detourMin })) + (b.luggage ? ' · <b>' + esc(t('luggage_short', { x: t('lug_' + b.luggage).toLowerCase() })) + '</b>' : '') + '</div>' +
+          '<div style="font-size:14px">' + ratingLine(p) + ' · ' + esc(b.walkM ? t('walk_to_route', { m: b.walkM }) : t('detour_min', { n: b.detourMin })) + (b.luggage ? ' · <b>' + esc(t('luggage_short', { x: t('lug_' + b.luggage).toLowerCase() })) + '</b>' : '') + '</div>' +
           '<div class="small">' + esc(t('pickup')) + ': ' + esc(b.pickupNote || '—') + (b.pickupEta ? ' · ~' + fmtTime(b.pickupEta) : '') + '<br>' + esc(t('dropoff')) + ': ' + esc(b.dropLabel) + '</div>' +
           tagsLine(p) +
           (b.status === 'pending'
@@ -775,6 +915,7 @@
         (b.pickupEta ? '<span style="font-weight:700;color:var(--accent)">~' + fmtTime(b.pickupEta) + '</span>' : '') + '</div>' +
         '<div class="small">' + (car ? esc(carText(car)) + (car.plate ? ' · <b>' + esc(car.plate) + '</b>' : '') + ' · ' : '') + b.price + ' ' + esc(t('uah')) +
         (b.luggage ? ' · ' + esc(t('luggage_short', { x: t('lug_' + b.luggage).toLowerCase() })) : '') + '</div>' +
+        (b.walkM ? '<div class="small" style="color:var(--accent);font-weight:600">' + esc(t(b.iAmDriver ? 'meet_driver' : 'meet_walk', { m: b.walkM })) + '</div>' : '') +
         '<div class="small">' + esc(t('pickup')) + ': ' + esc(b.pickup.note || '—') + ' <button class="btn link" style="min-height:32px;font-size:14px" data-act="showPickup">' + esc(t('show_on_map')) + '</button></div>' +
         (b.pickup.photoId ? '<button class="zoom" data-act="zoom" aria-label="' + esc(t('pickup_photo')) + '"><img class="photo mini" alt="' + esc(t('pickup_photo')) + '" hidden data-photo="' + esc(b.pickup.photoId) + '"></button>' : '') + '</div>';
       hydratePhotos(app.querySelector('#head'));
@@ -874,7 +1015,7 @@
         if (g) queueMsg({ bookingId: id, kind: 'geo', lat: g.lat, lng: g.lng, accuracy: g.accuracy, takenAt: g.takenAt, suspicious: g.suspicious });
       },
       showGeo(el) { openMap({ center: { lat: Number(el.dataset.lat), lng: Number(el.dataset.lng) }, readOnly: true }); },
-      showPickup() { openMap({ center: st.data.booking.pickup, readOnly: true }); },
+      showPickup() { const b = st.data.booking; openMap({ center: b.meet || b.pickup, readOnly: true }); },
       zoom(el) {
         const img = el.querySelector('img');
         if (!img || !img.src) return;
@@ -971,6 +1112,7 @@
     hydratePhotos();
     ACT = Object.assign({}, pointActs, {
       async save(el) {
+        const pd = S.draft.place.pt; // берём свежие данные: точка могла смениться после отрисовки
         if (!hasPt(pd)) return toast(t('need_point'));
         el.disabled = true;
         try {
@@ -999,6 +1141,7 @@
   async function render() {
     S.timers.forEach(clearInterval); S.timers = []; S.onOutbox = null; ACT = {};
     document.querySelectorAll('.sheet').forEach((x) => x.remove());
+    hideTopMap();
     app.classList.remove('full');
     document.documentElement.lang = lang;
     const r = parse();
@@ -1026,11 +1169,18 @@
   });
   const onField = (e) => {
     const el = e.target;
+    if (el.dataset.geo && e.type === 'input') onGeoInput(el);
     if (el.dataset.bind) set(el.dataset.bind, el.value);
     if (el.dataset.bind === 'reg.make') { const dl = document.getElementById('dl-models'); if (dl) dl.innerHTML = modelOptions(el.value.trim()); }
     if (el.dataset.bindCheck) set(el.dataset.bindCheck, el.checked);
   };
   document.addEventListener('input', onField);
+  // Ушли из поля адреса — прячем подсказки (с паузой, чтобы успел сработать выбор подсказки).
+  document.addEventListener('focusout', (e) => {
+    const el = e.target;
+    if (!el.dataset || !el.dataset.geo) return;
+    setTimeout(() => { const box = document.getElementById('sug-' + el.dataset.geo.replace(/\W/g, '-')); if (box && !box.contains(document.activeElement)) box.innerHTML = ''; }, 250);
+  });
   document.addEventListener('change', onField);
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && e.target.id === 'msg' && ACT.send) { e.preventDefault(); ACT.send(); }

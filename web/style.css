@@ -132,3 +132,17 @@ select.in { padding: 0 10px; }
 .list { display: flex; flex-direction: column; gap: 12px; }
 .empty { text-align: center; color: var(--muted); padding: 24px 8px; }
 .spin { text-align: center; color: var(--muted); padding: 32px 0; }
+
+/* Карта сверху, как в такси */
+.topmap { position: relative; max-width: 480px; margin: 0 auto; height: 36vh; min-height: 200px; max-height: 340px; background: var(--soft); }
+.topmap #tmap { position: absolute; inset: 0; }
+/* Подсказки адресов */
+.geo { position: relative; }
+.sug { position: absolute; left: 0; right: 0; top: calc(100% + 4px); z-index: 20; background: var(--card); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; box-shadow: 0 8px 24px rgba(0,0,0,.12); }
+.sug:empty { display: none; }
+.sugi { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; width: 100%; min-height: 48px; padding: 8px 12px; border: 0; border-bottom: 1px solid var(--line); background: none; text-align: left; }
+.sugi:last-child { border-bottom: 0; }
+.sugi:hover, .sugi:focus-visible { background: var(--soft); }
+/* Варианты маршрута */
+.routeopt { border: 2px solid var(--line); text-align: left; gap: 4px; }
+.routeopt[aria-pressed="true"] { border-color: var(--accent); }

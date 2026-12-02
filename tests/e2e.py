@@ -9,13 +9,20 @@ B = dict(latitude=48.4647, longitude=35.0462)
 P = dict(latitude=48.4335, longitude=34.9905)
 D = dict(latitude=48.4620, longitude=35.0400)
 SHOTS = "/tmp/shots/"
+ML = "/tmp/node_modules/maplibre-gl/dist/maplibre-gl"
 errors = []
 
 def ctx(browser, who, geo):
     c = browser.new_context(viewport={"width": 390, "height": 844}, device_scale_factor=2,
                             geolocation=geo, permissions=["geolocation"], locale="ru-RU")
-    # Внешние скрипты (Telegram, карта) в песочнице недоступны — отрезаем сразу, проверяем запасной путь.
-    c.route(re.compile(r"https://(telegram\.org|unpkg\.com|tiles\.openfreemap\.org)/.*"), lambda r: r.abort())
+    # Telegram в песочнице недоступен. Библиотеку карты отдаём с диска, вместо стиля улиц — пустой фон
+    # (плитки недоступны), чтобы проверить, как рисуются маршрут, пробки и точки.
+    c.route(re.compile(r"https://telegram\.org/.*"), lambda r: r.abort())
+    c.route(re.compile(r"https://unpkg\.com/.*"), lambda r: r.fulfill(path=ML + (".js" if r.request.url.endswith(".js") else ".css"),
+            content_type="text/javascript" if r.request.url.endswith(".js") else "text/css"))
+    c.route(re.compile(r"https://tiles\.openfreemap\.org/.*"), lambda r: r.abort())
+    c.route(re.compile(r"https://tiles\.openfreemap\.org/styles/.*"), lambda r: r.fulfill(content_type="application/json",
+            body='{"version":8,"sources":{},"layers":[{"id":"bg","type":"background","paint":{"background-color":"#e8eef2"}}]}'))
     p = c.new_page()
     p.on("pageerror", lambda e: errors.append(f"{who}: {e}"))
     p.on("console", lambda m: m.type == "error" and "ERR_FAILED" not in m.text and errors.append(f"{who} console: {m.text}"))
@@ -28,7 +35,7 @@ def shot(p, name):
     p.screenshot(path=SHOTS + name + ".png")
 
 with sync_playwright() as pw:
-    br = pw.chromium.launch()
+    br = pw.chromium.launch(args=["--use-gl=swiftshader", "--enable-webgl", "--ignore-gpu-blocklist"])
     dc, drv = ctx(br, "1001", A)
     pc, pas = ctx(br, "2002", P)
 
@@ -51,16 +58,26 @@ with sync_playwright() as pw:
     # ── водитель: маршрут ──
     expect(drv.get_by_role("heading", name="Куда вы едете?")).to_be_visible()
     drv.get_by_role("button", name="Гео сейчас").nth(0).click()
-    expect(drv.get_by_text("Точка на карте").first).to_be_visible()
-    drv.get_by_placeholder("Название (напр. Работа)").nth(0).fill("ж/м Победа")
+    # адрес по координатам подставился сам
+    expect(drv.get_by_role("textbox", name="Откуда", exact=True)).to_have_value("вулиця Тестова, 1", timeout=10000)
+    drv.get_by_role("textbox", name="Откуда", exact=True).fill("ж/м Победа")
+    drv.get_by_role("heading", name="Куда вы едете?").click()
     dc.set_geolocation(B)
     drv.get_by_role("button", name="Гео сейчас").nth(1).click()
-    expect(drv.get_by_placeholder("Название (напр. Работа)").nth(1)).to_be_visible()
-    drv.get_by_placeholder("Название (напр. Работа)").nth(1).fill("Центр")
-    # Карта в песочнице недоступна — проверяем, что приложение честно об этом говорит.
+    expect(drv.get_by_role("textbox", name="Куда", exact=True)).to_have_value("вулиця Тестова, 1", timeout=10000)
+    drv.get_by_role("textbox", name="Куда", exact=True).fill("Центр")
+    drv.get_by_role("heading", name="Куда вы едете?").click()
+    # Варианты маршрута с пробками, выбираем второй
+    expect(drv.get_by_role("button", name=re.compile("Вариант 1.*пробки \\+4 мин"))).to_be_visible(timeout=10000)
+    drv.get_by_role("button", name=re.compile("Вариант 2")).click()
+    expect(drv.get_by_role("button", name=re.compile("Вариант 2"))).to_have_attribute("aria-pressed", "true")
+    expect(drv.locator("#topmap canvas")).to_be_visible(timeout=15000)
+    drv.wait_for_timeout(1500)
+    shot(drv, "03a_driver_map")
+    # Карта для выбора точки открывается и закрывается
     drv.get_by_role("button", name="На карте").nth(0).click()
-    expect(drv.get_by_text("Карта сейчас недоступна")).to_be_visible(timeout=20000)
-    drv.get_by_role("button", name="Отменить").click()
+    expect(drv.get_by_text("Сдвиньте карту")).to_be_visible(timeout=20000)
+    drv.locator(".sheet").get_by_role("button", name="Отменить").click()
     drv.get_by_role("button", name="Уменьшить цену").click()
     expect(drv.get_by_role("button", name="Сейчас", exact=True)).to_have_attribute("aria-pressed", "true")
     expect(drv.get_by_role("button", name="Для чемодана")).to_have_attribute("aria-pressed", "true")
@@ -78,7 +95,7 @@ with sync_playwright() as pw:
     pas.get_by_role("link", name="Мои точки").click()
     pas.get_by_role("link", name="Добавить точку").click()
     pas.get_by_role("button", name="Гео сейчас").click()
-    pas.get_by_placeholder("Название (напр. Работа)").fill("Дом")
+    pas.get_by_role("textbox", name="Место", exact=True).fill("Дом")
     pas.get_by_label("Как вас найти").fill("Вход в супермаркет, синий навес, рядом остановка")
     with pas.expect_file_chooser() as fc:
         pas.get_by_role("button", name="Добавить фото места").click()
@@ -96,9 +113,10 @@ with sync_playwright() as pw:
     pas.get_by_role("link", name=re.compile("Мне нужно доехать")).click()
     pas.get_by_role("button", name="Мои точки").nth(0).click()
     pas.locator(".sheet").get_by_role("button", name=re.compile("^Дом")).click()
-    pc.set_geolocation(D)
-    pas.get_by_role("button", name="Гео сейчас").nth(1).click()
-    pas.get_by_placeholder("Название (напр. Работа)").fill("пр. Яворницкого")
+    pas.get_by_role("textbox", name="Куда", exact=True).fill("Мост")
+    pas.get_by_role("option", name=re.compile("ТЦ Мост-Сіті")).click()
+    expect(pas.get_by_text(re.compile("Ваша поездка"))).to_be_visible(timeout=10000)
+    expect(pas.get_by_text(re.compile("6,8 км"))).to_be_visible()
     pas.get_by_role("button", name="Чемодан", exact=True).click()
     pas.get_by_role("button", name="Через 15 мин").click()
     expect(pas.get_by_text(re.compile("Нужно в"))).to_be_visible()
@@ -109,6 +127,7 @@ with sync_playwright() as pw:
     expect(pas.get_by_text("Олег")).to_be_visible()
     expect(pas.get_by_text("новичок")).to_be_visible()
     expect(pas.get_by_text("Skoda Octavia, серый")).to_be_visible()
+    expect(pas.get_by_text(re.compile("пешком \\d+ м до маршрута"))).to_be_visible()
     shot(pas, "07_matches")
     pas.locator(".card").first.get_by_role("button").first.click()
 
@@ -121,6 +140,7 @@ with sync_playwright() as pw:
     expect(drv.get_by_role("link", name="Открыть чат")).to_be_visible()
     expect(pas.get_by_role("link", name="Позвонить")).to_be_visible(timeout=10000)
     expect(pas.get_by_text("AE 1234 XX")).to_be_visible()
+    expect(pas.get_by_text(re.compile("Подойдите к точке встречи"))).to_be_visible()
 
     # ── чат и офлайн-очередь ──
     pas.get_by_label("Сообщение").fill("Стою под синим навесом")

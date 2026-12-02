@@ -7,13 +7,15 @@ const { createApp, signInitData } = await import("../supabase/functions/poputi/i
 const BOT = "123456:DEV-TOKEN", SECRET = "dev-secret";
 const sql = postgres(Deno.env.get("DB_URL") ?? "postgres://postgres:test@localhost:5432/poputi_test", { onnotice: () => {} });
 await sql.unsafe("drop schema if exists poputi cascade");
-for (const m of ["001_init.sql", "002_stage_a.sql"]) {
+for (const m of ["001_init.sql", "002_stage_a.sql", "004_routes.sql"]) {
   await sql.unsafe(await Deno.readTextFile(new URL("../supabase/migrations/" + m, import.meta.url)));
 }
 
+import { fakeTomTom } from "./fake_tomtom.ts";
 const sent: unknown[] = [];
 const api = createApp({
   sql, botToken: BOT, webhookSecret: SECRET, appUrl: "http://localhost:8787/", fuelPrice: 60,
+  tomtomKey: "dev", fetch: fakeTomTom() as typeof fetch,
   sendTelegram: async (chat: number, text: string) => { sent.push({ chat, text }); console.log("TG →", chat, text); },
 });
 

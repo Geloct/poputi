@@ -19,13 +19,16 @@ const DB_URL = Deno.env.get("DB_URL") ?? "postgres://postgres:test@localhost:543
 
 const sql = postgres(DB_URL, { onnotice: () => {} });
 await sql.unsafe("drop schema if exists poputi cascade");
-for (const m of ["001_init.sql", "002_stage_a.sql"]) {
+for (const m of ["001_init.sql", "002_stage_a.sql", "004_routes.sql"]) {
   await sql.unsafe(await Deno.readTextFile(new URL("../supabase/migrations/" + m, import.meta.url)));
 }
 
+import { fakeTomTom } from "./fake_tomtom.ts";
 const sent: { chat: number; text: string }[] = [];
+const ttLog: string[] = [];
 const app = createApp({
   sql, botToken: BOT, webhookSecret: SECRET, appUrl: "https://example.test/app", fuelPrice: 60,
+  tomtomKey: "test-key", fetch: fakeTomTom(ttLog) as typeof fetch,
   sendTelegram: async (chat: number, text: string) => { sent.push({ chat, text }); },
 });
 
@@ -271,6 +274,68 @@ Deno.test("багаж: чемодан не предлагается машине
   assertEquals((await ok(pas, "booking.get", { id: b2.id })).booking.status, "done");
   assertEquals(sent.filter((s) => s.text.includes("Оцените")).length, 2);
   assertEquals((await ok(drv, "ride.get", { id: small.id })).ride.status, "done");
+});
+
+Deno.test("карты: адреса, маршрут с пробками и подбор в пределах 500 м от маршрута", async () => {
+  const drv = 9001, pas = 9002;
+  for (const [id, n] of [[drv, "Маршрут"], [pas, "Пешеход"]] as const) {
+    await ok(id, "me.get", {}, n);
+    await bot(contact(id, id, `+38050${id}`));
+  }
+  await ok(drv, "me.save", { firstName: "Маршрут", role: "driver", rulesAccepted: true, car: { makeModel: "Kia Rio", color: "white", plate: "AE9001AA", seats: 3 } });
+  await ok(pas, "me.save", { firstName: "Пешеход", role: "passenger", rulesAccepted: true });
+
+  // Подсказки адресов: только Днепр, Киев отфильтрован.
+  const found = await ok(pas, "geo.search", { q: "Мост" });
+  assertEquals(found.results.length, 2);
+  assert(found.results[0].label.includes("Мост"));
+  assertEquals((await ok(pas, "geo.search", { q: "ab" })).results.length, 0); // короче 3 букв — не тратим лимит
+  assertEquals((await ok(pas, "geo.reverse", { lat: 48.46, lng: 35.04 })).label, "вулиця Тестова, 1");
+
+  // Маршрут с вариантами: у первого есть пробка, у каждого — свой предел цены.
+  const plan = await ok(drv, "route.plan", { from: A, to: B, alternatives: true });
+  assertEquals(plan.routes.length, 3);
+  assertEquals(plan.routes[0].jams.length, 1);
+  assertEquals(plan.routes[0].jams[0].level, 2);
+  assert(plan.routes[0].points.length < 61, "линия упрощена");
+  assert(plan.routes[0].cap >= 20);
+  // Повторный запрос берётся из кеша, TomTom не дёргается.
+  const before = ttLog.length;
+  await ok(drv, "route.plan", { from: A, to: B, alternatives: true });
+  assertEquals(ttLog.length, before);
+
+  // Водитель выбирает вариант, крюк запрещён, пешком до 500 м.
+  const ride = await ok(drv, "ride.create", { from: A, to: B, departAt: soon(), seats: 2, price: 30, maxDetourMin: 0, walkRadiusM: 500, routeIndex: 0 });
+  const view = await ok(drv, "ride.get", { id: ride.id });
+  assert(Array.isArray(view.ride.route) && view.ride.route.length > 1, "маршрут сохранён");
+  assertEquals(view.ride.walkRadiusM, 500);
+
+  const near = { lat: 48.43901, lng: 34.99461 };  // ~300 м от линии
+  const far = { lat: 48.44246, lng: 34.99023 };   // ~800 м от линии
+  const drop = { lat: 48.46123, lng: 35.04008, label: "Центр" };
+  const mine = (r: { results: { rideId: string }[] }) => r.results.filter((x) => x.rideId === ride.id);
+  const hit = mine(await ok(pas, "search", { pickup: near, drop, at: soon() }));
+  assertEquals(hit.length, 1);
+  assertEquals((hit[0] as unknown as { mode: string }).mode, "walk");
+  const walk = (hit[0] as unknown as { walkM: number }).walkM;
+  assert(walk > 250 && walk < 350, `пешком ${walk} м`);
+  assertEquals(mine(await ok(pas, "search", { pickup: far, drop, at: soon() })).length, 0);
+  // В обратную сторону — не по пути.
+  assertEquals(mine(await ok(pas, "search", { pickup: { lat: drop.lat, lng: drop.lng }, drop: { ...near, label: "назад" }, at: soon() })).length, 0);
+
+  // Запрос сохраняет точку встречи на маршруте; водитель видит, сколько пассажиру идти.
+  const bk = await ok(pas, "booking.create", { rideId: ride.id, pickup: near, drop, price: 20 });
+  const req = (await ok(drv, "ride.get", { id: ride.id })).bookings[0];
+  assert(req.meet && Math.abs(req.meet.lat - near.lat) > 0.0005, "точка встречи — на маршруте, а не у пассажира");
+  assertEquals(req.walkM, walk);
+  assertEquals(await err(pas, "booking.create", { rideId: ride.id, pickup: far, drop, price: 20 }), "not_on_route");
+  void bk;
+});
+
+Deno.test("без ключа TomTom карты честно недоступны, а поездки работают как раньше", async () => {
+  const bare = createApp({ sql, botToken: BOT, webhookSecret: SECRET, appUrl: "", fuelPrice: 60, sendTelegram: async () => {} });
+  const res = await bare(new Request("https://x/poputi/api", { method: "POST", body: JSON.stringify({ initData: await initFor(9002, "Пешеход"), action: "geo.search", params: { q: "Мост" } }) }));
+  assertEquals((await res.json()).error, "maps_unavailable");
 });
 
 Deno.test("health отвечает и прибирает", async () => {
