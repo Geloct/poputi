@@ -436,6 +436,37 @@
   const hhmm = (d) => { const x = new Date(d); return String(x.getHours()).padStart(2, '0') + ':' + String(x.getMinutes()).padStart(2, '0'); };
   const snow = () => '<svg class="deco" viewBox="0 0 220 220" width="220" height="220" aria-hidden="true"><g fill="none" stroke="var(--deco)" stroke-width="3" stroke-linecap="round">' +
     [[150, 64, 3.0], [204, 150, 1.5], [96, 22, 1.0]].map(([x, y, s]) => '<path vector-effect="non-scaling-stroke" transform="translate(' + x + ' ' + y + ') scale(' + s + ')" d="M0 -10V10M-8.66 -5L8.66 5M-8.66 5L8.66 -5"/>').join('') + '</g></svg>';
+  // Время кнопками: «Сейчас», «+15», «+30», «+1 час» или своё время.
+  const WHEN = [['now', 0], ['15', 15], ['30', 30], ['60', 60], ['custom', null]];
+  function whenField(scope) {
+    const d = S.draft[scope];
+    if (!d.when) d.when = 'now';
+    const at = whenDate(d);
+    return '<div class="f" style="display:flex;flex-direction:column;gap:6px;font-size:14px;font-weight:600">' + esc(t(scope === 'drive' ? 'depart' : 'when')) +
+      '<div class="wrap">' + WHEN.map(([k]) => '<button class="chip" data-act="when" data-scope="' + scope + '" data-v="' + k + '" aria-pressed="' + (d.when === k) + '">' + esc(t('when_' + k)) + '</button>').join('') + '</div>' +
+      (d.when === 'custom' ? '<input class="in" type="time" aria-label="' + esc(t('when_custom')) + '" data-bind="' + scope + '.time" value="' + esc(d.time || hhmm(Date.now() + 60 * 60000)) + '">' : '') +
+      (at ? '<span class="small" style="font-weight:400">' + esc(t(scope === 'drive' ? 'depart_at_time' : 'need_at_time', { time: fmtTime(at) })) + '</span>' : '') + '</div>';
+  }
+  function whenDate(d) {
+    if (d.when === 'custom') return timeToDate(d.time || hhmm(Date.now() + 60 * 60000));
+    const m = (WHEN.find((w) => w[0] === d.when) || WHEN[0])[1];
+    return new Date(Date.now() + m * 60000);
+  }
+  // Багаж: 0 — нет, 1 — сумка, 2 — чемодан, 3 — крупный груз.
+  function luggageField(scope, key, labelKey, prefix) {
+    const d = S.draft[scope];
+    if (d[key] == null) d[key] = scope === 'drive' ? 2 : 0;
+    return '<div style="display:flex;flex-direction:column;gap:6px;font-size:14px;font-weight:600">' + esc(t(labelKey)) +
+      '<div class="wrap">' + [0, 1, 2, 3].map((n) => '<button class="chip" data-act="lug" data-scope="' + scope + '" data-key="' + key + '" data-v="' + n + '" aria-pressed="' + (d[key] === n) + '">' + esc(t(prefix + n)) + '</button>').join('') + '</div></div>';
+  }
+  const colorName = (c) => { const k = 'color_' + c; const s = t(k); return s === k ? (c || '') : s; };
+  const carText = (c) => (c && (c.makeModel || c.make_model) ? (c.makeModel || c.make_model) + ', ' + colorName(c.color).toLowerCase() : '');
+  const formActs = {
+    when(el) { S.draft[el.dataset.scope].when = el.dataset.v; rerender(); },
+    lug(el) { S.draft[el.dataset.scope][el.dataset.key] = Number(el.dataset.v); rerender(); },
+  };
+
+  function curSeason() { const a = LS.get('accent', 'auto'); return a === 'auto' ? season() : a; }
   function season() { const m = new Date().getMonth() + 1; return m === 12 || m <= 2 ? 'winter' : m <= 5 ? 'spring' : m <= 8 ? 'summer' : 'autumn'; }
 
   // ───────── экраны ─────────
@@ -446,16 +477,16 @@
     try { await loadMe(); } catch (e) { if (!S.me) return mountError(e); }
     const me = S.me;
     if (!me.user.registered) {
-      mount('<div class="hero">' + (season() === 'winter' ? snow() : '') +
-        '<div class="city">' + esc(t('city')) + ' · ' + esc(t('season_' + season())) + '</div>' +
+      mount('<div class="hero">' + (curSeason() === 'winter' ? snow() : '') +
+        '<div class="city">' + esc(t('city')) + ' · ' + esc(t('season_' + curSeason())) + '</div>' +
         '<h1>' + esc(t('app_name')) + '</h1><p>' + esc(t('tagline')) + '</p>' +
         '<ol class="steps"><li><b>1</b>' + esc(t('step1')) + '</li><li><b>2</b>' + esc(t('step2')) + '</li><li><b>3</b>' + esc(t('step3')) + '</li></ol></div>' +
         '<a class="btn big push" href="#/register">' + esc(t('start')) + '</a>');
       return;
     }
     const trips = me.trips || [];
-    mount('<div class="hero" style="gap:10px;padding-top:8px">' + (season() === 'winter' ? snow() : '') +
-      '<div class="city">' + esc(t('city')) + ' · ' + esc(t('season_' + season())) + '</div>' +
+    mount('<div class="hero" style="gap:10px;padding-top:8px">' + (curSeason() === 'winter' ? snow() : '') +
+      '<div class="city">' + esc(t('city')) + ' · ' + esc(t('season_' + curSeason())) + '</div>' +
       '<h1 style="font-size:40px">' + esc(t('app_name')) + '</h1></div>' +
       (me.user.paused ? '<div class="warn">' + esc(t('err_paused')) + '</div>' : '') +
       '<a class="choice main" href="#/request"><b>' + esc(t('need_ride')) + '</b><span>' + esc(t('need_ride_sub')) + '</span></a>' +
@@ -470,20 +501,32 @@
       '<p class="small center">' + ratingLine(me.rating) + '</p>');
   }
 
-  // Регистрация и профиль: телефон из Telegram, имя, роль, машина.
+  // Регистрация и профиль: телефон из Telegram, имя, роль, машина, тема.
+  const CARS = window.POPUTI_CARS || { makes: {}, colors: [] };
+  function splitCar(mm) {
+    mm = String(mm || '');
+    const make = Object.keys(CARS.makes).sort((a, b) => b.length - a.length).find((m) => mm === m || mm.startsWith(m + ' '));
+    if (make) return { make, model: mm.slice(make.length).trim() };
+    const i = mm.indexOf(' ');
+    return i > 0 ? { make: mm.slice(0, i), model: mm.slice(i + 1) } : { make: mm, model: '' };
+  }
+  const modelOptions = (make) => (CARS.makes[make] || []).map((m) => '<option value="' + esc(m) + '">').join('');
   async function viewRegister() {
     if (!S.me) { try { await loadMe(); } catch (e) { return mountError(e); } }
     const me = S.me, r = S.draft.reg;
     if (!r.init) {
+      const sc = splitCar(me.car && me.car.make_model);
       Object.assign(r, {
         init: true, firstName: me.user.firstName, role: me.user.role, lang,
         minDriverRating: String(me.user.minDriverRating),
-        makeModel: me.car ? me.car.make_model : '', color: me.car ? me.car.color : '', plate: me.car ? me.car.plate : '', seats: me.car ? String(me.car.seats) : '3',
+        make: sc.make, model: sc.model, color: me.car ? me.car.color : '', plate: me.car ? me.car.plate : '', seats: me.car ? String(me.car.seats) : '3',
+        theme: LS.get('theme', 'auto'), accent: LS.get('accent', 'auto'),
       });
     }
     const drv = r.role === 'driver';
     const inp = (k, label, extra) => '<label class="f">' + esc(label) + '<input class="in" data-bind="reg.' + k + '" value="' + esc(r[k] || '') + '" ' + (extra || '') + '></label>';
-    mount((me.user.registered ? back('#/') : back('#/')) +
+    const sel = (k, opts) => '<select class="in" data-bind="reg.' + k + '">' + opts.map(([v, l]) => '<option value="' + v + '"' + (String(r[k]) === String(v) ? ' selected' : '') + '>' + esc(l) + '</option>').join('') + '</select>';
+    mount(back('#/') +
       '<h1>' + esc(me.user.registered ? t('profile') : t('registration')) + '</h1>' +
       (me.user.phoneVerified
         ? '<div class="card" style="flex-direction:row;align-items:center;gap:12px"><svg viewBox="0 0 24 24" width="28" height="28" aria-hidden="true"><circle cx="12" cy="12" r="12" fill="var(--soft)"/><path d="M7.5 12.5l3 3 6-6.5" fill="none" stroke="var(--accent)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>' +
@@ -492,17 +535,25 @@
       inp('firstName', t('name'), 'maxlength="40" autocomplete="given-name"') +
       '<div class="seg"><button data-act="role" data-v="passenger" aria-pressed="' + !drv + '">' + esc(t('passenger')) + '</button><button data-act="role" data-v="driver" aria-pressed="' + drv + '">' + esc(t('driver')) + '</button></div>' +
       (drv
-        ? '<div class="grid2">' + inp('makeModel', t('car_model'), 'maxlength="40" placeholder="Skoda Octavia"') + inp('color', t('car_color'), 'maxlength="30"') +
-          inp('plate', t('car_plate'), 'maxlength="15" placeholder="AE 1234 XX" autocapitalize="characters"') +
-          '<label class="f">' + esc(t('car_seats')) + '<select class="in" data-bind="reg.seats">' + [1, 2, 3, 4, 5, 6].map((n) => '<option' + (String(n) === r.seats ? ' selected' : '') + '>' + n + '</option>').join('') + '</select></label></div>' +
+        ? '<div class="grid2">' +
+          inp('make', t('car_make'), 'list="dl-makes" maxlength="30" autocomplete="off" placeholder="Skoda"') +
+          inp('model', t('car_model'), 'list="dl-models" maxlength="30" autocomplete="off" placeholder="Octavia"') + '</div>' +
+          '<datalist id="dl-makes">' + Object.keys(CARS.makes).map((m) => '<option value="' + esc(m) + '">').join('') + '</datalist>' +
+          '<datalist id="dl-models">' + modelOptions(r.make) + '</datalist>' +
+          '<div style="display:flex;flex-direction:column;gap:6px;font-size:14px;font-weight:600">' + esc(t('car_color')) + '<div class="wrap">' +
+          CARS.colors.map(([c, hex]) => '<button class="chip" data-act="color" data-v="' + c + '" aria-pressed="' + (r.color === c) + '"><span class="swatch" style="background:' + hex + '"></span>' + esc(t('color_' + c)) + '</button>').join('') + '</div></div>' +
+          '<div class="grid2">' + inp('plate', t('car_plate'), 'maxlength="15" placeholder="AE 1234 XX" autocapitalize="characters"') +
+          '<label class="f">' + esc(t('car_seats')) + sel('seats', [1, 2, 3, 4, 5, 6].map((n) => [n, n])) + '</label></div>' +
           '<p class="small">' + esc(t('plate_why')) + '</p>'
-        : '<label class="f">' + esc(t('min_driver_rating')) + '<select class="in" data-bind="reg.minDriverRating">' +
-          [['0', t('any')], ['4', '4,0'], ['4.5', '4,5']].map(([v, l]) => '<option value="' + v + '"' + (Number(v) === Number(r.minDriverRating) ? ' selected' : '') + '>' + esc(l) + '</option>').join('') + '</select></label>') +
-      '<label class="f">' + esc(t('language')) + '<select class="in" data-bind="reg.lang"><option value="uk"' + (r.lang === 'uk' ? ' selected' : '') + '>Українська</option><option value="ru"' + (r.lang === 'ru' ? ' selected' : '') + '>Русский</option></select></label>' +
+        : '<label class="f">' + esc(t('min_driver_rating')) + sel('minDriverRating', [['0', t('any')], ['4', '4,0'], ['4.5', '4,5']]) + '</label>') +
+      '<div class="grid2"><label class="f">' + esc(t('theme')) + sel('theme', [['auto', t('theme_auto')], ['light', t('theme_light')], ['dark', t('theme_dark')]]) + '</label>' +
+      '<label class="f">' + esc(t('accent')) + sel('accent', [['auto', t('accent_auto')], ['winter', t('season_winter')], ['spring', t('season_spring')], ['summer', t('season_summer')], ['autumn', t('season_autumn')]]) + '</label></div>' +
+      '<label class="f">' + esc(t('language')) + sel('lang', [['uk', 'Українська'], ['ru', 'Русский']]) + '</label>' +
       (me.user.registered ? '' : '<label class="check"><input type="checkbox" data-bind-check="reg.rules"' + (r.rules ? ' checked' : '') + '>' + esc(t('rules')) + '</label>') +
       '<button class="btn big push" data-act="save">' + esc(t('done')) + '</button>');
     ACT = {
       role(el) { r.role = el.dataset.v; rerender(); },
+      color(el) { r.color = el.dataset.v; rerender(); },
       phone() {
         if (!tg || !tg.requestContact) return toast(t('phone_via_bot'));
         tg.requestContact(async (sent) => {
@@ -518,14 +569,17 @@
       },
       async save(el) {
         if (!me.user.registered && !r.rules) return toast(t('err_rules_required'));
+        if (drv && (!String(r.make || '').trim() || !String(r.model || '').trim() || !r.color || !String(r.plate || '').trim())) return toast(t('need_car_fields'));
         el.disabled = true;
         try {
+          const makeModel = (String(r.make || '').trim() + ' ' + String(r.model || '').trim()).trim();
           await api('me.save', {
             firstName: r.firstName, role: r.role, lang: r.lang, rulesAccepted: !!r.rules || me.user.registered,
             minDriverRating: Number(r.minDriverRating),
-            car: drv || r.makeModel ? { makeModel: r.makeModel, color: r.color, plate: r.plate, seats: Number(r.seats) } : undefined,
+            car: drv || makeModel ? { makeModel, color: r.color, plate: r.plate, seats: Number(r.seats) } : undefined,
           });
           lang = r.lang; LS.set('lang', lang);
+          LS.set('theme', r.theme); LS.set('accent', r.accent); applyTheme();
           await loadMe();
           haptic();
           go(drv ? 'drive' : 'request');
@@ -538,25 +592,25 @@
   async function viewRequest() {
     if (!S.me) { try { await loadMe(); } catch (e) { return mountError(e); } }
     const d = S.draft.request;
-    if (!d.time) d.time = hhmm(Date.now() + 10 * 60000);
     const cap = hasPt(d.pickup) && hasPt(d.drop) ? priceCap(d.pickup, d.drop) : 0;
     if (d.price == null) d.price = 50;
     if (cap && d.price > cap) d.price = cap;
     mount(back('#/') + '<h1>' + esc(t('where_to')) + '</h1>' +
       pointField('request.pickup', t('pickup'), { note: true }) +
       pointField('request.drop', t('dropoff'), { label: true }) +
-      '<label class="f">' + esc(t('when')) + '<input class="in" type="time" data-bind="request.time" value="' + esc(d.time) + '"></label>' +
+      whenField('request') +
+      luggageField('request', 'luggage', 'luggage', 'lug_') +
       '<div data-cap="' + (cap || 1000) + '">' + stepper('request.price', cap) + '</div>' +
       '<div class="warn">' + esc(t('alarm_hint')) + '</div>' +
       '<button class="btn big push" data-act="find">' + esc(t('find_car')) + '</button>');
     hydratePhotos();
-    ACT = Object.assign({}, pointActs, commonActs, {
+    ACT = Object.assign({}, pointActs, commonActs, formActs, {
       find() {
         if (!hasPt(d.pickup)) return toast(t('need_pickup'));
         if (!hasPt(d.drop)) return toast(t('need_drop'));
-        const at = timeToDate(d.time);
+        const at = whenDate(d);
         if (!at) return toast(t('need_time'));
-        S.search = { pickup: d.pickup, drop: Object.assign({}, d.drop, { label: d.drop.label || t('point_on_map') }), at: at.getTime(), price: d.price };
+        S.search = { pickup: d.pickup, drop: Object.assign({}, d.drop, { label: d.drop.label || t('point_on_map') }), at: at.getTime(), price: d.price, luggage: d.luggage || 0 };
         go('matches');
       },
     });
@@ -570,7 +624,7 @@
     async function load() {
       app.querySelector('#res').innerHTML = '<div class="spin">' + esc(t('searching')) + '</div>';
       try {
-        st.data = await api('search', { pickup: q.pickup, drop: q.drop, at: q.at });
+        st.data = await api('search', { pickup: q.pickup, drop: q.drop, at: q.at, luggage: q.luggage || 0 });
         draw();
       } catch (e) { app.querySelector('#res').innerHTML = '<div class="warn">' + esc(errText(e)) + '</div>'; }
     }
@@ -584,8 +638,9 @@
       app.querySelector('#res').innerHTML = shown.length ? shown.map((r, i) => {
         const mine = q.price;
         return '<div class="card"><div class="spread"><span class="title">' + esc(r.driver.name) + '</span><span class="price">' + r.price + ' ' + esc(t('uah')) + '</span></div>' +
-          '<div style="font-size:14px">' + ratingLine(r.driver) + (r.car ? ' · ' + esc(r.car) : '') + '</div>' +
-          '<div class="small">' + esc(t('pickup_at', { time: fmtTime(r.pickupAt) })) + ' · ' + esc(t('detour_min', { n: r.detourMin })) + ' · ' + esc(t('seats_left', { n: r.seatsLeft })) + '</div>' +
+          '<div style="font-size:14px">' + ratingLine(r.driver) + (r.car ? ' · ' + esc(carText(r.car)) : '') + '</div>' +
+          '<div class="small">' + esc(t('pickup_at', { time: fmtTime(r.pickupAt) })) + ' · ' + esc(t('detour_min', { n: r.detourMin })) + ' · ' + esc(t('seats_left', { n: r.seatsLeft })) +
+          ' · ' + esc(t('trunk_short', { x: t('trunk_' + (r.maxLuggage == null ? 2 : r.maxLuggage)).toLowerCase() })) + '</div>' +
           tagsLine(r.driver) +
           (mine >= r.price
             ? '<button class="btn" data-act="book" data-i="' + i + '" data-p="' + r.price + '">' + esc(t('send_request')) + '</button>'
@@ -609,7 +664,7 @@
             rideId: r.rideId,
             pickup: { lat: q.pickup.lat, lng: q.pickup.lng, note: q.pickup.note || '', placeId: q.pickup.placeId || undefined, photo: q.pickup.photo || undefined },
             drop: { lat: q.drop.lat, lng: q.drop.lng, label: q.drop.label },
-            price: Number(el.dataset.p),
+            price: Number(el.dataset.p), luggage: q.luggage || 0,
           });
           haptic(); go('trip/' + b.id);
         } catch (e) { el.disabled = false; fail(e); }
@@ -623,7 +678,6 @@
     if (!S.me) { try { await loadMe(); } catch (e) { return mountError(e); } }
     if (!S.me.car) { S.draft.reg.role = 'driver'; toast(t('need_car')); return go('register'); }
     const d = S.draft.drive, car = S.me.car;
-    if (!d.time) d.time = hhmm(Date.now() + 15 * 60000);
     if (!d.seats) d.seats = String(Math.min(2, car.seats));
     if (d.detour == null) d.detour = '5';
     if (d.minRating == null) d.minRating = '4';
@@ -631,27 +685,28 @@
     if (d.price == null) d.price = 50;
     if (cap && d.price > cap) d.price = cap;
     const sel = (k, opts) => '<select class="in" data-bind="drive.' + k + '">' + opts.map(([v, l]) => '<option value="' + v + '"' + (String(d[k]) === String(v) ? ' selected' : '') + '>' + esc(l) + '</option>').join('') + '</select>';
-    mount(back('#/') + '<h1>' + esc(t('where_you_go')) + '</h1><p class="sub">' + esc(car.color + ' ' + car.make_model + ' · ' + car.plate) + '</p>' +
+    mount(back('#/') + '<h1>' + esc(t('where_you_go')) + '</h1><p class="sub">' + esc(carText(car) + ' · ' + car.plate) + '</p>' +
       pointField('drive.from', t('from'), { label: true }) +
       pointField('drive.to', t('to'), { label: true }) +
-      '<div class="grid2"><label class="f">' + esc(t('depart')) + '<input class="in" type="time" data-bind="drive.time" value="' + esc(d.time) + '"></label>' +
-      '<label class="f">' + esc(t('free_seats')) + sel('seats', Array.from({ length: car.seats }, (_, i) => [i + 1, i + 1])) + '</label>' +
+      whenField('drive') +
+      '<div class="grid2"><label class="f">' + esc(t('free_seats')) + sel('seats', Array.from({ length: car.seats }, (_, i) => [i + 1, i + 1])) + '</label>' +
       '<label class="f">' + esc(t('max_detour')) + sel('detour', [[0, '0'], [3, '3'], [5, '5'], [10, '10'], [15, '15']]) + '</label>' +
       '<label class="f">' + esc(t('min_pass_rating')) + sel('minRating', [['4', '4,0'], ['4.5', '4,5'], ['', t('any')]]) + '</label></div>' +
+      luggageField('drive', 'trunk', 'trunk', 'trunk_') +
       '<p class="small">' + esc(t('newbies_note')) + '</p>' +
       '<div data-cap="' + (cap || 1000) + '">' + stepper('drive.price', cap) + '</div>' +
       '<button class="btn big push" data-act="publish">' + esc(t('publish')) + '</button>');
-    ACT = Object.assign({}, pointActs, commonActs, {
+    ACT = Object.assign({}, pointActs, commonActs, formActs, {
       async publish(el) {
         if (!hasPt(d.from) || !hasPt(d.to)) return toast(t('need_route'));
-        const at = timeToDate(d.time);
+        const at = whenDate(d);
         el.disabled = true;
         try {
           const r = await api('ride.create', {
             from: { lat: d.from.lat, lng: d.from.lng, label: d.from.label || t('point_on_map') },
             to: { lat: d.to.lat, lng: d.to.lng, label: d.to.label || t('point_on_map') },
             departAt: at.getTime(), seats: Number(d.seats), maxDetourMin: Number(d.detour),
-            minPassengerRating: d.minRating === '' ? null : Number(d.minRating), price: d.price,
+            minPassengerRating: d.minRating === '' ? null : Number(d.minRating), price: d.price, maxLuggage: d.trunk,
           });
           haptic(); go('ride/' + r.id);
         } catch (e) { el.disabled = false; fail(e); }
@@ -676,7 +731,7 @@
         const p = b.passenger;
         const cp = st.counter[b.id] || b.price;
         return '<div class="card"><div class="spread"><span class="title">' + esc(p.name) + '</span><span class="price">' + b.price + ' ' + esc(t('uah')) + '</span></div>' +
-          '<div style="font-size:14px">' + ratingLine(p) + ' · ' + esc(t('detour_min', { n: b.detourMin })) + '</div>' +
+          '<div style="font-size:14px">' + ratingLine(p) + ' · ' + esc(t('detour_min', { n: b.detourMin })) + (b.luggage ? ' · <b>' + esc(t('luggage_short', { x: t('lug_' + b.luggage).toLowerCase() })) + '</b>' : '') + '</div>' +
           '<div class="small">' + esc(t('pickup')) + ': ' + esc(b.pickupNote || '—') + (b.pickupEta ? ' · ~' + fmtTime(b.pickupEta) : '') + '<br>' + esc(t('dropoff')) + ': ' + esc(b.dropLabel) + '</div>' +
           tagsLine(p) +
           (b.status === 'pending'
@@ -718,7 +773,8 @@
       const { booking: b, other: o, car } = st.data;
       app.querySelector('#head').innerHTML = '<div class="card" style="gap:4px"><div class="spread"><span class="title">' + esc(o.name) + ' ' + ratingLine(o) + '</span>' +
         (b.pickupEta ? '<span style="font-weight:700;color:var(--accent)">~' + fmtTime(b.pickupEta) + '</span>' : '') + '</div>' +
-        '<div class="small">' + (car ? esc(car.color + ' ' + car.makeModel) + (car.plate ? ' · <b>' + esc(car.plate) + '</b>' : '') + ' · ' : '') + b.price + ' ' + esc(t('uah')) + '</div>' +
+        '<div class="small">' + (car ? esc(carText(car)) + (car.plate ? ' · <b>' + esc(car.plate) + '</b>' : '') + ' · ' : '') + b.price + ' ' + esc(t('uah')) +
+        (b.luggage ? ' · ' + esc(t('luggage_short', { x: t('lug_' + b.luggage).toLowerCase() })) : '') + '</div>' +
         '<div class="small">' + esc(t('pickup')) + ': ' + esc(b.pickup.note || '—') + ' <button class="btn link" style="min-height:32px;font-size:14px" data-act="showPickup">' + esc(t('show_on_map')) + '</button></div>' +
         (b.pickup.photoId ? '<button class="zoom" data-act="zoom" aria-label="' + esc(t('pickup_photo')) + '"><img class="photo mini" alt="' + esc(t('pickup_photo')) + '" hidden data-photo="' + esc(b.pickup.photoId) + '"></button>' : '') + '</div>';
       hydratePhotos(app.querySelector('#head'));
@@ -768,7 +824,7 @@
         ? '<div style="display:flex;flex-direction:column;gap:8px">' +
           '<div class="btns"><button class="btn small" data-act="here">' + esc(t('i_am_here')) + '</button><button class="btn small" data-act="sendPhoto">' + esc(t('photo_place')) + '</button><button class="btn small" data-act="sendGeo">' + esc(t('geo')) + '</button></div>' +
           '<div class="row"><input class="in" id="msg" aria-label="' + esc(t('message')) + '" placeholder="' + esc(t('message')) + '" maxlength="500" data-bind="chat.' + id + '" value="' + esc(S.draft.chat[id] || '') + '">' +
-          '<button class="btn" style="width:48px;padding:0" data-act="send" aria-label="' + esc(t('send')) + '"><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M5 12h13M13 6l6 6-6 6" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></button></div>' +
+          '<button class="btn" style="width:48px;padding:0" data-act="send" aria-label="' + esc(t('send')) + '"><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M5 12h13M13 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></button></div>' +
           '<div class="spread">' + (o.phone ? '<a class="btn link" href="tel:' + esc(o.phone) + '">' + esc(t('call')) + '</a>' : '<span></span>') +
           (b.status === 'accepted' ? '<button class="btn link" data-act="finish">' + esc(t('trip_over')) + '</button>' : '') +
           '<button class="btn link" style="color:var(--bad)" data-act="cancel">' + esc(t('cancel')) + '</button></div></div>'
@@ -971,6 +1027,7 @@
   const onField = (e) => {
     const el = e.target;
     if (el.dataset.bind) set(el.dataset.bind, el.value);
+    if (el.dataset.bind === 'reg.make') { const dl = document.getElementById('dl-models'); if (dl) dl.innerHTML = modelOptions(el.value.trim()); }
     if (el.dataset.bindCheck) set(el.dataset.bindCheck, el.checked);
   };
   document.addEventListener('input', onField);
@@ -980,14 +1037,30 @@
   });
   window.addEventListener('hashchange', render);
 
+  // ───────── темы: светлая/тёмная как в Telegram и сезонный цвет ─────────
+  function applyTheme() {
+    const theme = LS.get('theme', 'auto'), accent = LS.get('accent', 'auto');
+    const dark = theme === 'dark' || (theme === 'auto' && (tg ? tg.colorScheme === 'dark'
+      : !!(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches)));
+    const b = document.body;
+    b.className = b.className.replace(/\bs-\w+/g, '').trim();
+    b.classList.add('s-' + (accent === 'auto' ? season() : accent));
+    b.classList.toggle('dark', dark);
+    if (tg) {
+      try {
+        const bg = getComputedStyle(b).getPropertyValue('--bg').trim();
+        if (tg.setHeaderColor) tg.setHeaderColor(bg);
+        if (tg.setBackgroundColor) tg.setBackgroundColor(bg);
+      } catch (_) {}
+    }
+  }
+
   // ───────── запуск ─────────
-  document.body.classList.add('s-' + season());
+  applyTheme();
+  if (tg && tg.onEvent) tg.onEvent('themeChanged', applyTheme);
   if (tg) {
     try {
       tg.ready(); tg.expand();
-      const bg = getComputedStyle(document.body).getPropertyValue('--bg').trim();
-      if (tg.setHeaderColor) tg.setHeaderColor(bg);
-      if (tg.setBackgroundColor) tg.setBackgroundColor(bg);
       if (tg.disableVerticalSwipes) tg.disableVerticalSwipes();
       tg.BackButton.onClick(() => history.back());
       const sp = tg.initDataUnsafe && tg.initDataUnsafe.start_param; // переход по ссылке из уведомления

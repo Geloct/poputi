@@ -38,8 +38,11 @@ with sync_playwright() as pw:
     drv.get_by_role("link", name="Начать").click()
     expect(drv.get_by_text("Номер подтверждён через Telegram")).to_be_visible()
     drv.get_by_role("button", name="Водитель").click()
-    drv.get_by_label("Марка и модель").fill("Skoda Octavia")
-    drv.get_by_label("Цвет").fill("серая")
+    drv.get_by_label("Марка").fill("Skoda")
+    # подсказки моделей появились для выбранной марки
+    assert drv.locator("#dl-models option[value='Octavia']").count() == 1
+    drv.get_by_label("Модель").fill("Octavia")
+    drv.get_by_role("button", name="Серый").click()
     drv.get_by_label("Госномер").fill("AE 1234 XX")
     drv.get_by_label("Принимаю правила").check()
     shot(drv, "02_register_driver")
@@ -59,6 +62,8 @@ with sync_playwright() as pw:
     expect(drv.get_by_text("Карта сейчас недоступна")).to_be_visible(timeout=20000)
     drv.get_by_role("button", name="Отменить").click()
     drv.get_by_role("button", name="Уменьшить цену").click()
+    expect(drv.get_by_role("button", name="Сейчас", exact=True)).to_have_attribute("aria-pressed", "true")
+    expect(drv.get_by_role("button", name="Для чемодана")).to_have_attribute("aria-pressed", "true")
     shot(drv, "03_driver_route")
     drv.get_by_role("button", name="Опубликовать маршрут").click()
     expect(drv.get_by_role("heading", name="Запросы по пути")).to_be_visible()
@@ -94,17 +99,23 @@ with sync_playwright() as pw:
     pc.set_geolocation(D)
     pas.get_by_role("button", name="Гео сейчас").nth(1).click()
     pas.get_by_placeholder("Название (напр. Работа)").fill("пр. Яворницкого")
+    pas.get_by_role("button", name="Чемодан", exact=True).click()
+    pas.get_by_role("button", name="Через 15 мин").click()
+    expect(pas.get_by_text(re.compile("Нужно в"))).to_be_visible()
+    pas.get_by_role("button", name="Сейчас", exact=True).click()
     pas.wait_for_timeout(500)
     shot(pas, "06_request")
     pas.get_by_role("button", name="Найти машину").click()
     expect(pas.get_by_text("Олег")).to_be_visible()
     expect(pas.get_by_text("новичок")).to_be_visible()
+    expect(pas.get_by_text("Skoda Octavia, серый")).to_be_visible()
     shot(pas, "07_matches")
     pas.locator(".card").first.get_by_role("button").first.click()
 
     # ── поездка: ожидание → водитель берёт ──
     expect(pas.get_by_text("Ждём ответа водителя")).to_be_visible()
     expect(drv.get_by_text("Марина")).to_be_visible(timeout=10000)
+    expect(drv.get_by_text("багаж: чемодан")).to_be_visible()
     shot(drv, "08_driver_requests")
     drv.get_by_role("button", name="Взять").click()
     expect(drv.get_by_role("link", name="Открыть чат")).to_be_visible()
@@ -153,6 +164,13 @@ with sync_playwright() as pw:
     drv.reload()
     expect(drv.get_by_text("★ 4,0")).to_be_visible(timeout=10000)  # отзыв открылся: оценили оба
     shot(drv, "13_home_driver")
+
+    # Тёмная тема из профиля
+    drv.get_by_role("link", name="Профиль").click()
+    drv.get_by_label("Тема").select_option("dark")
+    drv.get_by_role("button", name="Готово").click()
+    expect(drv.locator("body.dark")).to_have_count(1)
+    shot(drv, "14_dark_route")
 
     br.close()
 

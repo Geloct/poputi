@@ -4,11 +4,23 @@
   --warn-bg: #FFF1E0; --warn-ink: #5C3300; --bad: #B3261E; --bad-bg: #FDE7E5; --bad-ink: #8C1D18;
   --star: #8A5D00;
   /* сезонные цвета (по умолчанию зима) */
+  --on-accent: #FFFFFF;
   --bg: #EEF4F8; --accent: #1E5FA8; --accent-hover: #164A84; --soft: #DCE8F2; --deco: #B7CDE0; --soft-ink: #164A84;
 }
 body.s-spring { --bg: #F1F7EE; --accent: #2E6B30; --accent-hover: #24552A; --soft: #DDEBD8; --deco: #B9D7AE; --soft-ink: #24552A; }
 body.s-summer { --bg: #FFF8EC; --accent: #A24F00; --accent-hover: #823F00; --soft: #F8E5C6; --deco: #F0CD95; --soft-ink: #823F00; }
 body.s-autumn { --bg: #F8F1EC; --accent: #8E3A1A; --accent-hover: #722E15; --soft: #F0DED3; --deco: #DDB49E; --soft-ink: #722E15; }
+
+/* Тёмная тема: включается как в Telegram или вручную в профиле. Акцент светлее, текст на нём тёмный. */
+body.dark { --ink: #E6EEF4; --muted: #A3B3C2; --line: #2E4254; --card: #172634; --bg: #0E1822;
+  --warn-bg: #3A2B14; --warn-ink: #FFD9A8; --bad: #FF8A80; --bad-bg: #3B1D1B; --bad-ink: #FFB4AB; --star: #F2C14E;
+  --on-accent: #0E1822; --accent: #7DB3F0; --accent-hover: #9BC6F5; --soft: #1D3346; --deco: #2E4A63; --soft-ink: #BFD9F7; }
+body.dark.s-spring { --accent: #7CC47F; --accent-hover: #97D39A; --soft: #1C3322; --deco: #2C4A32; --soft-ink: #C3E6C4; }
+body.dark.s-summer { --accent: #F0A458; --accent-hover: #F4B97A; --soft: #3A2A16; --deco: #5A4122; --soft-ink: #FAD9B0; }
+body.dark.s-autumn { --accent: #E58C6B; --accent-hover: #EDA68B; --soft: #3A221A; --deco: #5A3528; --soft-ink: #F5CBBB; }
+body.dark .sheet { background: rgba(0, 0, 0, .6); }
+body.dark .toast { background: #E6EEF4; color: #0E1822; }
+.swatch { width: 14px; height: 14px; border-radius: 50%; display: inline-block; margin-right: 6px; vertical-align: -2px; border: 1px solid rgba(0,0,0,.25); }
 
 * { box-sizing: border-box; }
 html, body { margin: 0; background: var(--bg); color: var(--ink); }
@@ -41,7 +53,7 @@ p { margin: 0; }
 .warn { background: var(--warn-bg); color: var(--warn-ink); border-radius: 14px; padding: 12px 14px; font-size: 14px; line-height: 1.45; }
 .info { background: var(--soft); border-radius: 12px; padding: 10px 12px; font-size: 13px; line-height: 1.45; }
 
-.btn { min-height: 46px; border-radius: 12px; border: 0; background: var(--accent); color: #fff; font-weight: 700; font-size: 16px; display: inline-flex; align-items: center; justify-content: center; padding: 0 16px; text-align: center; }
+.btn { min-height: 46px; border-radius: 12px; border: 0; background: var(--accent); color: var(--on-accent); font-weight: 700; font-size: 16px; display: inline-flex; align-items: center; justify-content: center; padding: 0 16px; text-align: center; }
 .btn:hover { background: var(--accent-hover); }
 .btn.big { min-height: 56px; border-radius: 16px; font-size: 18px; }
 .btn.ghost { background: var(--card); color: var(--accent); border: 2px solid var(--accent); }
@@ -62,11 +74,11 @@ select.in { padding: 0 10px; }
 
 .seg { display: flex; gap: 10px; }
 .seg button { flex: 1; min-height: 48px; border-radius: 12px; font-weight: 700; background: var(--card); border: 2px solid var(--line); }
-.seg button[aria-pressed="true"] { background: var(--accent); color: #fff; border-color: var(--accent); }
+.seg button[aria-pressed="true"] { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
 
 .chip { min-height: 44px; padding: 0 14px; border-radius: 22px; font-size: 14px; font-weight: 600; background: var(--card); border: 1px solid var(--line); }
-.chip[aria-pressed="true"] { background: var(--accent); color: #fff; border-color: var(--accent); }
-.chip.bad[aria-pressed="true"] { background: var(--bad); border-color: var(--bad); }
+.chip[aria-pressed="true"] { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
+.chip.bad[aria-pressed="true"] { background: var(--bad); border-color: var(--bad); color: var(--on-accent); }
 .tag { font-size: 12px; font-weight: 600; padding: 4px 10px; border-radius: 12px; background: var(--soft); color: var(--soft-ink); display: inline-block; }
 .tag.bad { background: var(--bad-bg); color: var(--bad-ink); }
 .star { color: var(--star); font-weight: 700; }
@@ -95,7 +107,7 @@ select.in { padding: 0 10px; }
 .choice { display: flex; flex-direction: column; gap: 4px; border-radius: 18px; padding: 18px 20px; border: 0; text-align: left; }
 .choice b { font-size: 20px; }
 .choice span { font-size: 14px; }
-.choice.main { background: var(--accent); color: #fff; }
+.choice.main { background: var(--accent); color: var(--on-accent); }
 .choice.alt { background: var(--card); color: var(--ink); border: 1px solid var(--line); }
 
 .chat { flex: 1; min-height: 120px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; padding: 4px 0; }

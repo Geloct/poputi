@@ -32,6 +32,10 @@ export const CFG = {
   cityRadiusKm: 40,
   searchBeforeMin: 20,        // водитель может забрать на 20 мин раньше желаемого
   searchAfterMin: 45,         // …или до 45 мин позже
+  bookingTtlMin: 15,          // заявка без ответа снимается через 15 минут
+  rideCloseAfterMin: 30,      // маршрут закрывается через 30 минут после выезда
+  reminderBeforeMin: 10,      // за 10 минут до выезда бот спрашивает водителя, в силе ли маршрут
+  autoFinishHours: 3,         // принятая поездка без «Поездка окончена» завершается сама через 3 часа
 };
 
 export const TAGS = {
@@ -159,6 +163,11 @@ function pt(v: Any): Pt {
   if (!inCity(p)) throw new AppError("outside_city");
   return p;
 }
+// Багаж: 0 — нет, 1 — сумка, 2 — чемодан, 3 — крупный груз.
+function luggage(v: unknown): number {
+  const n = Math.round(Number(v));
+  return Number.isFinite(n) ? Math.min(3, Math.max(0, n)) : 0;
+}
 function uuid(v: unknown): string {
   const s = String(v ?? "");
   if (!/^[0-9a-f-]{36}$/i.test(s)) throw new AppError("bad_request");
@@ -195,6 +204,9 @@ const NOTE: Record<string, Record<string, string>> = {
     counter_declined: "Пасажир ({name}) відмовляється від вашої ціни.",
     booking_cancelled: "Поїздку скасовано ({name}).",
     ride_cancelled: "Водій скасував маршрут.",
+    booking_expired: "Водій не відповів, запит знято. Пошукайте іншу машину в застосунку.",
+    ride_reminder: "Ваш маршрут о {time} ще в силі? Якщо плани змінилися, скасуйте його, щоб пасажири не чекали.",
+    rate_prompt: "Поїздку завершено. Оцініть, будь ласка, попутника — це допомагає всім.",
     msg_new: "{name}: нове повідомлення в чаті поїздки.",
     arrived: "{name}: «Я на місці».",
     paused: "Акаунт на перевірці після скарг. Напишіть у підтримку.",
@@ -212,6 +224,9 @@ const NOTE: Record<string, Record<string, string>> = {
     counter_declined: "Пассажир ({name}) отказывается от вашей цены.",
     booking_cancelled: "Поездка отменена ({name}).",
     ride_cancelled: "Водитель отменил маршрут.",
+    booking_expired: "Водитель не ответил, запрос снят. Поищите другую машину в приложении.",
+    ride_reminder: "Ваш маршрут в {time} ещё в силе? Если планы поменялись, отмените его, чтобы пассажиры не ждали.",
+    rate_prompt: "Поездка завершена. Оцените, пожалуйста, попутчика — это помогает всем.",
     msg_new: "{name}: новое сообщение в чате поездки.",
     arrived: "{name}: «Я на месте».",
     paused: "Аккаунт на проверке после жалоб. Напишите в поддержку.",
@@ -369,7 +384,8 @@ export function createApp(deps: Deps) {
         from poputi.bookings b join poputi.rides r on r.id = b.ride_id
         where (b.passenger_id = ${tg.id} or r.driver_id = ${tg.id})
           and (b.status in ('pending', 'countered', 'accepted')
-               or (b.status = 'done' and b.finished_at > now() - interval '7 days'))
+               or (b.status = 'done' and b.finished_at > now() - interval '7 days')
+               or (b.status = 'expired' and b.created_at > now() - interval '2 hours'))
         order by r.depart_at desc limit 20`;
       const rides = await sql`
         select r.id, r.from_label, r.to_label, r.depart_at, r.seats_left, r.price,
@@ -400,7 +416,8 @@ export function createApp(deps: Deps) {
       const role = p.role === "driver" ? "driver" : "passenger";
       const name = str(p.firstName, 40);
       if (!name) throw new AppError("name_required");
-      const lang = p.lang === "ru" ? "ru" : "uk";
+      // Язык меняем, только если его прислали; иначе оставляем прежний.
+      const lang = p.lang === "ru" || p.lang === "uk" ? p.lang : u.lang;
       if (role === "driver" || p.car) {
         const c = p.car || {};
         const car = { mm: str(c.makeModel, 40), color: str(c.color, 30), plate: str(c.plate, 15).toUpperCase(), seats: Math.round(num(c.seats)) };
@@ -483,14 +500,15 @@ export function createApp(deps: Deps) {
       if (price < CFG.minPrice || price > cap) throw new AppError("price_over_cap");
       const maxDetour = Math.min(30, Math.max(0, Math.round(num(p.maxDetourMin ?? 5))));
       const minRating = p.minPassengerRating == null || p.minPassengerRating === "" ? null : Math.min(5, Math.max(0, num(p.minPassengerRating)));
+      const maxLuggage = luggage(p.maxLuggage ?? 2);
       const [{ n }] = await sql`
         select count(*)::int as n from poputi.rides where driver_id = ${tg.id} and status = 'open' and depart_at > now()`;
       if (n >= 3) throw new AppError("too_many_rides");
       const [r] = await sql`
         insert into poputi.rides (driver_id, from_lat, from_lng, from_label, to_lat, to_lng, to_label, depart_at,
-          seats_total, seats_left, price, max_detour_min, min_passenger_rating)
+          seats_total, seats_left, price, max_detour_min, min_passenger_rating, max_luggage)
         values (${tg.id}, ${a.lat}, ${a.lng}, ${str(p.from.label, 80) || "—"}, ${b.lat}, ${b.lng}, ${str(p.to.label, 80) || "—"},
-          ${departAt}, ${seats}, ${seats}, ${price}, ${maxDetour}, ${minRating})
+          ${departAt}, ${seats}, ${seats}, ${price}, ${maxDetour}, ${minRating}, ${maxLuggage})
         returning id`;
       return { id: r.id, cap };
     },
@@ -507,14 +525,14 @@ export function createApp(deps: Deps) {
       for (const b of rows) {
         bookings.push({
           id: b.id, status: b.status, price: b.price, counterPrice: b.counter_price, detourMin: b.detour_min,
-          pickupNote: b.pickup_note, hasPhoto: !!b.pickup_photo_id, dropLabel: b.drop_label, pickupEta: b.pickup_eta,
+          pickupNote: b.pickup_note, hasPhoto: !!b.pickup_photo_id, dropLabel: b.drop_label, pickupEta: b.pickup_eta, luggage: b.luggage,
           passenger: { ...publicUser({ id: b.passenger_id, first_name: b.first_name }), ...(await ratingOf(Number(b.passenger_id))) },
         });
       }
       return {
         ride: {
           id: r.id, fromLabel: r.from_label, toLabel: r.to_label, departAt: r.depart_at, seatsLeft: r.seats_left,
-          seatsTotal: r.seats_total, price: r.price, status: r.status, minPassengerRating: r.min_passenger_rating,
+          seatsTotal: r.seats_total, price: r.price, status: r.status, minPassengerRating: r.min_passenger_rating, maxLuggage: r.max_luggage,
         },
         bookings,
         hiddenLowRating: 0,
@@ -539,12 +557,13 @@ export function createApp(deps: Deps) {
       assertRegistered(u);
       const P = pt(p.pickup), D = pt(p.drop);
       const at = new Date(num(p.at));
+      const bag = luggage(p.luggage ?? 0);
       const rides = await sql`
         select r.*, u.first_name, c.make_model, c.color
         from poputi.rides r
         join poputi.users u on u.id = r.driver_id and not u.paused
         left join poputi.cars c on c.user_id = r.driver_id
-        where r.status = 'open' and r.seats_left > 0 and r.driver_id <> ${tg.id}
+        where r.status = 'open' and r.seats_left > 0 and r.driver_id <> ${tg.id} and r.max_luggage >= ${bag}
           and r.depart_at between ${new Date(at.getTime() - 3 * 3600000)} and ${new Date(at.getTime() + 2 * 3600000)}
           and r.depart_at > now() - interval '15 minutes'
           and not exists (select 1 from poputi.blocks bl where (bl.user_id = ${tg.id} and bl.blocked_id = r.driver_id)
@@ -562,11 +581,12 @@ export function createApp(deps: Deps) {
         out.push({
           rideId: r.id,
           driver: { ...publicUser({ id: r.driver_id, first_name: r.first_name }), ...(await ratingOf(Number(r.driver_id))) },
-          car: r.make_model ? `${r.color} ${r.make_model}` : "",
+          car: r.make_model ? { makeModel: r.make_model, color: r.color } : null,
           departAt: r.depart_at,
           pickupAt,
           detourMin: d.detourMin,
           seatsLeft: r.seats_left,
+          maxLuggage: r.max_luggage,
           price: Math.min(r.price, cap),
           cap,
         });
@@ -587,6 +607,8 @@ export function createApp(deps: Deps) {
       const P = pt(p.pickup), D = pt(p.drop);
       const d = detour({ lat: Number(r.from_lat), lng: Number(r.from_lng) }, { lat: Number(r.to_lat), lng: Number(r.to_lng) }, P, D);
       if (d.detourMin > r.max_detour_min + 2) throw new AppError("not_on_route");
+      const bag = luggage(p.luggage ?? 0);
+      if (bag > r.max_luggage) throw new AppError("luggage_no_room");
       const myRating = await ratingOf(tg.id);
       if (r.min_passenger_rating != null && !myRating.isNew && (myRating.rating ?? 0) < Number(r.min_passenger_rating)) {
         throw new AppError("ride_unavailable");
@@ -605,9 +627,9 @@ export function createApp(deps: Deps) {
       try {
         [b] = await sql`
           insert into poputi.bookings (ride_id, passenger_id, pickup_lat, pickup_lng, pickup_note, pickup_photo_id,
-            drop_lat, drop_lng, drop_label, price, detour_min, pickup_eta)
+            drop_lat, drop_lng, drop_label, price, detour_min, pickup_eta, luggage)
           values (${r.id}, ${tg.id}, ${P.lat}, ${P.lng}, ${str(p.pickup.note, 200)}, ${photoId},
-            ${D.lat}, ${D.lng}, ${str(p.drop.label, 80) || "—"}, ${price}, ${d.detourMin}, ${pickupEta})
+            ${D.lat}, ${D.lng}, ${str(p.drop.label, 80) || "—"}, ${price}, ${d.detourMin}, ${pickupEta}, ${bag})
           returning id`;
       } catch (e) {
         if (String((e as Error).message).includes("bookings_one_active")) throw new AppError("already_requested");
@@ -697,6 +719,7 @@ export function createApp(deps: Deps) {
           id: b.id, status: b.status, price: b.price, counterPrice: b.counter_price, iAmDriver,
           fromLabel: b.from_label, toLabel: b.to_label, dropLabel: b.drop_label, departAt: b.depart_at, pickupEta: b.pickup_eta,
           pickup: { lat: Number(b.pickup_lat), lng: Number(b.pickup_lng), note: b.pickup_note, photoId: b.pickup_photo_id },
+          luggage: b.luggage,
           reviewed: !!rev,
         },
         other: {
@@ -821,11 +844,47 @@ export function createApp(deps: Deps) {
     await send(from.id, note(u.lang, "start"), deps.appUrl || undefined, note(u.lang, "open"));
   }
 
-  async function cleanup() {
-    // Фото из чатов храним 7 дней.
+  // Фоновая уборка. Вызывается раз в минуту (pg_cron → /tick) и попутно из /health.
+  let lastTick = 0;
+  async function tick(force = false) {
+    if (!force && Date.now() - lastTick < 30000) return { skipped: true };
+    lastTick = Date.now();
+    // 1. Заявки без ответа: 15 минут или водитель уже уехал.
+    const expired = await sql`
+      update poputi.bookings b set status = 'expired'
+      from poputi.rides r
+      where r.id = b.ride_id and b.status in ('pending', 'countered')
+        and (b.created_at < now() - make_interval(mins => ${CFG.bookingTtlMin})
+             or r.depart_at < now() - make_interval(mins => ${CFG.bookingTtlMin}) or r.status <> 'open')
+      returning b.passenger_id`;
+    for (const e of expired) await notify(Number(e.passenger_id), "booking_expired", {}, "/request");
+    // 2. Напоминание водителю за 10 минут до выезда (один раз).
+    const soon = await sql`
+      update poputi.rides set reminded_at = now()
+      where status = 'open' and reminded_at is null
+        and depart_at between now() and now() + make_interval(mins => ${CFG.reminderBeforeMin})
+      returning id, driver_id, depart_at`;
+    for (const r of soon) {
+      const time = new Date(r.depart_at).toLocaleTimeString("uk-UA", { hour: "2-digit", minute: "2-digit", timeZone: "Europe/Kyiv" });
+      await notify(Number(r.driver_id), "ride_reminder", { time }, `/ride/${r.id}`);
+    }
+    // 3. Прошедшие маршруты закрываем.
+    await sql`update poputi.rides set status = 'done'
+              where status = 'open' and depart_at < now() - make_interval(mins => ${CFG.rideCloseAfterMin})`;
+    // 4. Принятые поездки, которые забыли завершить, завершаем и просим оценить.
+    const finished = await sql`
+      update poputi.bookings b set status = 'done', finished_at = now()
+      from poputi.rides r
+      where r.id = b.ride_id and b.status = 'accepted' and r.depart_at < now() - make_interval(hours => ${CFG.autoFinishHours})
+      returning b.id, b.passenger_id, r.driver_id`;
+    for (const f of finished) {
+      await notify(Number(f.passenger_id), "rate_prompt", {}, `/rate/${f.id}`);
+      await notify(Number(f.driver_id), "rate_prompt", {}, `/rate/${f.id}`);
+    }
+    // 5. Фото из чатов храним 7 дней.
     await sql`delete from poputi.photos where kind = 'chat' and created_at < now() - interval '7 days'
               and id not in (select pickup_photo_id from poputi.bookings where pickup_photo_id is not null and status in ('pending','countered','accepted'))`;
-    await sql`update poputi.rides set status = 'done' where status = 'open' and depart_at < now() - interval '6 hours'`;
+    return { expired: expired.length, reminded: soon.length, finished: finished.length };
   }
 
   // ── HTTP ──
@@ -838,14 +897,17 @@ export function createApp(deps: Deps) {
   const json = (data: unknown, status = 200) =>
     new Response(JSON.stringify(data), { status, headers: { ...cors, "content-type": "application/json" } });
 
-  return async function handle(req: Request): Promise<Response> {
+  const handle = async function handle(req: Request): Promise<Response> {
     const path = new URL(req.url).pathname.replace(/\/+$/, "");
     if (req.method === "OPTIONS") return new Response(null, { headers: cors });
     try {
       if (path.endsWith("/health")) {
         await sql`select 1`;
-        await cleanup();
+        await tick();
         return json({ ok: true });
+      }
+      if (path.endsWith("/tick")) {
+        return json({ ok: true, ...(await tick()) });
       }
       if (path.endsWith("/bot") && req.method === "POST") {
         const got = (req.headers.get("x-telegram-bot-api-secret-token") || "").trim();
@@ -876,6 +938,8 @@ export function createApp(deps: Deps) {
       return json({ ok: false, error: "server" }, 500);
     }
   };
+  // tick доступен и напрямую — для тестов.
+  return Object.assign(handle, { tick });
 }
 
 // ───────────────────────── запуск в Supabase ─────────────────────────

@@ -7,7 +7,9 @@ const { createApp, signInitData } = await import("../supabase/functions/poputi/i
 const BOT = "123456:DEV-TOKEN", SECRET = "dev-secret";
 const sql = postgres(Deno.env.get("DB_URL") ?? "postgres://postgres:test@localhost:5432/poputi_test", { onnotice: () => {} });
 await sql.unsafe("drop schema if exists poputi cascade");
-await sql.unsafe(await Deno.readTextFile(new URL("../supabase/migrations/001_init.sql", import.meta.url)));
+for (const m of ["001_init.sql", "002_stage_a.sql"]) {
+  await sql.unsafe(await Deno.readTextFile(new URL("../supabase/migrations/" + m, import.meta.url)));
+}
 
 const sent: unknown[] = [];
 const api = createApp({

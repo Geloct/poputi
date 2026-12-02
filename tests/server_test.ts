@@ -19,7 +19,9 @@ const DB_URL = Deno.env.get("DB_URL") ?? "postgres://postgres:test@localhost:543
 
 const sql = postgres(DB_URL, { onnotice: () => {} });
 await sql.unsafe("drop schema if exists poputi cascade");
-await sql.unsafe(await Deno.readTextFile(new URL("../supabase/migrations/001_init.sql", import.meta.url)));
+for (const m of ["001_init.sql", "002_stage_a.sql"]) {
+  await sql.unsafe(await Deno.readTextFile(new URL("../supabase/migrations/" + m, import.meta.url)));
+}
 
 const sent: { chat: number; text: string }[] = [];
 const app = createApp({
@@ -227,6 +229,48 @@ Deno.test("жалобы от трёх людей ставят аккаунт н�
   assertEquals(await err(bad, "ride.create", { from: A, to: B, departAt: soon(), seats: 1, price: 40 }), "paused");
   const [u] = await sql`select paused from poputi.users where id = ${bad}`;
   assertEquals(u.paused, true);
+});
+
+Deno.test("багаж: чемодан не предлагается машине без места", async () => {
+  const drv = 8008, pas = 8009;
+  for (const [id, n] of [[drv, "Багажник"], [pas, "Чемодан"]] as const) {
+    await ok(id, "me.get", {}, n);
+    await bot(contact(id, id, `+38050${id}`));
+  }
+  await ok(drv, "me.save", { firstName: "Багажник", role: "driver", rulesAccepted: true, car: { makeModel: "Daewoo Matiz", color: "red", plate: "AE8008AA", seats: 3 } });
+  await ok(pas, "me.save", { firstName: "Чемодан", role: "passenger", rulesAccepted: true });
+  const small = await ok(drv, "ride.create", { from: A, to: B, departAt: soon(), seats: 2, price: 40, maxLuggage: 1 });
+  const all = await ok(pas, "search", { pickup: P, drop: D, at: soon(), luggage: 0 });
+  assert(all.results.some((r: { rideId: string }) => r.rideId === small.id));
+  const big = await ok(pas, "search", { pickup: P, drop: D, at: soon(), luggage: 2 });
+  assert(!big.results.some((r: { rideId: string }) => r.rideId === small.id), "машина с местом только под сумку не должна показываться");
+  assertEquals(await err(pas, "booking.create", { rideId: small.id, pickup: P, drop: D, price: 25, luggage: 2 }), "luggage_no_room");
+  const b = await ok(pas, "booking.create", { rideId: small.id, pickup: P, drop: D, price: 25, luggage: 1 });
+  assertEquals((await ok(drv, "ride.get", { id: small.id })).bookings[0].luggage, 1);
+
+  // Автоактуализация: заявка без ответа 15 минут снимается, пассажиру приходит сообщение.
+  await sql`update poputi.bookings set created_at = now() - interval '16 minutes' where id = ${b.id}`;
+  sent.length = 0;
+  await app.tick(true);
+  assertEquals((await ok(pas, "booking.get", { id: b.id })).booking.status, "expired");
+  assert(sent.some((s) => s.chat === pas && s.text.includes("запрос снят")), "пассажир получил уведомление о снятии");
+
+  // Напоминание водителю за 10 минут до выезда — ровно один раз.
+  await sql`update poputi.rides set depart_at = now() + interval '5 minutes' where id = ${small.id}`;
+  sent.length = 0;
+  await app.tick(true);
+  await app.tick(true);
+  assertEquals(sent.filter((s) => s.chat === drv && s.text.includes("ещё в силе")).length, 1);
+
+  // Принятая, но забытая поездка завершается сама и просит оценку у обоих.
+  const b2 = await ok(pas, "booking.create", { rideId: small.id, pickup: P, drop: D, price: 25 });
+  await ok(drv, "booking.respond", { id: b2.id, action: "accept" });
+  await sql`update poputi.rides set depart_at = now() - interval '4 hours' where id = ${small.id}`;
+  sent.length = 0;
+  await app.tick(true);
+  assertEquals((await ok(pas, "booking.get", { id: b2.id })).booking.status, "done");
+  assertEquals(sent.filter((s) => s.text.includes("Оцените")).length, 2);
+  assertEquals((await ok(drv, "ride.get", { id: small.id })).ride.status, "done");
 });
 
 Deno.test("health отвечает и прибирает", async () => {
